@@ -21,8 +21,10 @@ type Hex = `0x${string}`;
  *   signature check can need millions, and providers cap `eth_call` gas.
  * - `blockNumber()` (optional): `eth_blockNumber`. With it, a contract check reads at that block and
  *   reports it (`block` in the verdict); without it, at the latest, reporting none.
- * - `chainId` (optional): names the chain in a `VerificationCache`'s keys. Without it, the reader
- *   object itself does, so one cache can serve several readers either way.
+ * - `chainId` (optional): names the chain in a `VerificationCache`'s keys, so readers of one chain
+ *   share entries. It must be the RPC's actual chain (`jsonRpcChainReader` checks it): a reader
+ *   that names the wrong one would fill the cache for that chain. Without it, the reader object
+ *   itself names the chain.
  *
  * Every method REJECTS when the RPC fails, including a node that cannot read an old block (no
  * archive): the verdict is then `unavailable`, never `not-authorized`.

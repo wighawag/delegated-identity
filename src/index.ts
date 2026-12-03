@@ -198,9 +198,11 @@ export type VerificationOptions = {
 	/**
 	 * Check at this block instead of the latest (the chain's node must still serve its state: an
 	 * archive node for old blocks, `unavailable` otherwise). "Was this proof valid at block B?"
+	 * Unused without a `chain` (an ECDSA proof is timeless). With a `cache`, an acceptance at B is
+	 * kept until evicted: pass a finalized block, which a reorg cannot change.
 	 */
 	atBlock?: bigint;
-	/** Reuse chain reads and contract verdicts (`createVerificationCache`); needs a `chain`. */
+	/** Reuse chain reads and contract verdicts (`createVerificationCache`). Unused without a `chain`. */
 	cache?: VerificationCache;
 };
 
@@ -329,8 +331,9 @@ export async function verifyAccount(
 			? {ok: true, via: 'contract', ...(block === undefined ? {} : {block})}
 			: {ok: false, reason: 'not-authorized', account: 'contract', ...(block === undefined ? {} : {block})};
 		if (cache) {
-			const ttl = atBlock !== undefined ? Infinity : valid ? cache.ttl.positive : cache.ttl.negative;
-			cacheSet(cache, key, verdict, ttl);
+			// An acceptance at an explicit block stays true; a refusal may be the gas limit's.
+			const ttl = valid ? (atBlock !== undefined ? Infinity : cache.ttl.positive) : cache.ttl.negative;
+			cacheSet(cache, key, {...verdict}, ttl);
 		}
 		return verdict;
 	};
@@ -377,9 +380,6 @@ function checkedOptions(options: VerificationOptions | undefined): VerificationP
 	if (!options?.chain) {
 		if (policy === 'ecdsa-rejected') {
 			throw new Error("the 'ecdsa-rejected' policy needs a chain: without one, no account could prove itself");
-		}
-		if (options?.atBlock !== undefined || options?.cache) {
-			throw new Error('atBlock and cache need a chain');
 		}
 	}
 	if (options?.atBlock !== undefined && (typeof options.atBlock !== 'bigint' || options.atBlock < 0n)) {

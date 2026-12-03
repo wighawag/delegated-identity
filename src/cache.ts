@@ -28,7 +28,9 @@ export type VerificationCache = {
  * - `negativeTtlMs` (default 5 s): how long a refusal is reused, kept short so a newly deployed or
  *   newly approved account is not locked out.
  *
- * Verdicts read at an explicit block (`atBlock`) never change, and are kept until evicted.
+ * Acceptances at an explicit block (`atBlock`, which should be finalized: a reorg could change an
+ * unfinalized one) never change, and are kept until evicted; refusals there keep `negativeTtlMs`
+ * (one may come from too low a gas limit).
  * `maxEntries` (default 10,000) bounds the cache, least recently used out first.
  */
 export function createVerificationCache(options?: {
@@ -39,6 +41,12 @@ export function createVerificationCache(options?: {
 	/** the clock, for tests */
 	now?: () => number;
 }): VerificationCache {
+	for (const name of ['codeTtlMs', 'positiveTtlMs', 'negativeTtlMs'] as const) {
+		const ttl = options?.[name];
+		if (ttl !== undefined && !(typeof ttl === 'number' && ttl >= 0)) {
+			throw new Error(`${name} is a number of milliseconds, got ${ttl}`);
+		}
+	}
 	return {
 		entries: new Map(),
 		ttl: {
@@ -46,9 +54,18 @@ export function createVerificationCache(options?: {
 			positive: options?.positiveTtlMs ?? 600_000,
 			negative: options?.negativeTtlMs ?? 5_000,
 		},
-		maxEntries: Math.max(1, options?.maxEntries ?? 10_000),
+		maxEntries:
+			options?.maxEntries === undefined
+				? 10_000
+				: Number.isSafeInteger(options.maxEntries) && options.maxEntries > 0
+					? options.maxEntries
+					: invalid(`maxEntries is a positive integer, got ${options.maxEntries}`),
 		now: options?.now ?? Date.now,
 	};
+}
+
+function invalid(message: string): never {
+	throw new Error(message);
 }
 
 /** The cached value under `key`, refreshed as most recently used, or `undefined`. */

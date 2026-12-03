@@ -147,7 +147,8 @@ export function jsonRpcChainReader(options: {
 /**
  * The identity chains of a service's configuration (its IDENTITY_CHAINS): entries separated by
  * commas or newlines, each `<domain>=<chainId>@<rpcUrl>`, the chain id in decimal and mandatory,
- * the URL http(s). Keyed by the app origin each domain names (`fromDomainToOrigin`), so a verifier
+ * the URL http(s) (no commas: they separate entries). The domain as an origin is written (lowercase,
+ * no path, no default port), or it throws: it would never match a proof. Keyed by the app origin each domain names (`fromDomainToOrigin`), so a verifier
  * looks up the origin a proof names. At most one chain per domain: a domain listed twice throws, as
  * does any malformed entry. An app origin absent from the map has no identity chain (EOA only).
  */
@@ -183,6 +184,16 @@ export function parseIdentityChains(text: string | undefined): Map<string, Ident
 			throw new Error(`malformed domain "${domain}"`);
 		}
 		const origin = fromDomainToOrigin(domain);
+		let canonical: string;
+		try {
+			canonical = new URL(origin).origin;
+		} catch {
+			throw new Error(`malformed domain "${domain}"`);
+		}
+		if (canonical !== origin) {
+			// Proofs name the origin as the browser writes it: this one would never match a proof.
+			throw new Error(`"${domain}" is not written as an origin is (write "${canonical}")`);
+		}
 		if (chains.has(origin)) {
 			throw new Error(`${origin} has more than one identity chain`);
 		}

@@ -655,6 +655,10 @@ describe('parseIdentityChains', () => {
 			'game.example=1@not a url',
 			'=1@https://rpc.example',
 			'game.example=1@https://a.example,https://game.example=2@https://b.example',
+			'Game.example=1@https://rpc.example',
+			'game.example:443=1@https://rpc.example',
+			'https://game.example/=1@https://rpc.example',
+			'game.example/path=1@https://rpc.example',
 		]) {
 			expect(() => api.parseIdentityChains(text), text).toThrow();
 		}
@@ -667,9 +671,25 @@ describe('parseIdentityChains', () => {
 });
 
 describe('verifyAccount options', () => {
-	it('refuses atBlock or a cache without a chain', async () => {
+	it('ignores atBlock and a cache without a chain: an ECDSA proof is timeless', async () => {
 		const proof = {address: WALLET_ADDRESS, appOrigin: APP, keySet: KEY_SET, ownershipSignature: OWNERSHIP_SIGNATURE};
-		await expect(verifyAccount(proof, {atBlock: 1n})).rejects.toThrow(/need a chain/);
-		await expect(verifyAccount(proof, {cache: api.createVerificationCache()})).rejects.toThrow(/need a chain/);
+		const cache = api.createVerificationCache();
+		expect(await verifyAccount(proof, {atBlock: 1n, cache})).toEqual({ok: true, via: 'ecdsa'});
+		expect(await verifyAccount({...proof, address: (await createAccount(APP)).address}, {cache})).toEqual({
+			ok: false,
+			reason: 'not-authorized',
+		});
+	});
+
+	it('refuses a cache that could not be bounded or timed', () => {
+		for (const options of [
+			{maxEntries: NaN},
+			{maxEntries: 0},
+			{maxEntries: 1.5},
+			{positiveTtlMs: NaN},
+			{codeTtlMs: -1},
+		]) {
+			expect(() => api.createVerificationCache(options), JSON.stringify(options)).toThrow();
+		}
 	});
 });

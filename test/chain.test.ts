@@ -1067,6 +1067,47 @@ describe('the verification cache', () => {
 		expect(cache.entries.size).toBeLessThanOrEqual(3);
 	});
 
+	it('a caller mutating a verdict does not change the cached one; a refusal at a block is not kept past its TTL', async () => {
+		let now = 0;
+		const cache = createVerificationCache({now: () => now});
+		const owners = [newOwner()];
+		const safe = await deploySafe(owners, 1, 54n);
+		const {keySet, message} = publication();
+		const proof = {
+			address: safe,
+			appOrigin: APP,
+			keySet,
+			ownershipSignature: await safeSignature(safe, message, owners),
+		};
+		const B = chain.latest;
+		const first = await verifyAccount(proof, {chain: chain.reader(), cache, atBlock: B});
+		Object.assign(first, {ok: false, reason: 'not-authorized'});
+		expect(await verifyAccount(proof, {chain: chain.reader(), cache, atBlock: B})).toEqual({
+			ok: true,
+			via: 'contract',
+			block: B,
+		});
+		// too little gas for the Safe to answer: a refusal, kept only negativeTtlMs
+		const starved = 'https://starved.example';
+		const starvedProof = {
+			...proof,
+			appOrigin: starved,
+			ownershipSignature: await safeSignature(safe, originPublicKeyPublicationMessage(starved, keySet), owners),
+		};
+		expect(await verifyAccount(starvedProof, {chain: chain.reader(), cache, atBlock: B, gas: 40_000n})).toEqual({
+			ok: false,
+			reason: 'not-authorized',
+			account: 'contract',
+			block: B,
+		});
+		now = 6_000;
+		expect(await verifyAccount(starvedProof, {chain: chain.reader(), cache, atBlock: B})).toEqual({
+			ok: true,
+			via: 'contract',
+			block: B,
+		});
+	});
+
 	it('keys by chain: a verdict on one chain is not reused for another', async () => {
 		const cache = createVerificationCache();
 		const owners = [newOwner()];
