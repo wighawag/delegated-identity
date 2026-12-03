@@ -2,8 +2,8 @@
 
 A wallet authorizes a KEY SET for an app's origin once, and the key set's signing key then signs each request. A service checks both proofs and learns which account a request speaks for, with no wallet prompt per request.
 
-- **The key set**: an Ed25519 signing key and an X25519 encryption key, derived from the account's origin private key (`deriveKeySet`; with `@etherplay/connect`, its per-origin "origin key"). Each is HKDF-SHA256 of the origin private key under its own label (`delegated-identity ed25519 signing key`, `delegated-identity x25519 encryption key`), so every device of the account derives the same set and neither key is converted from the other. `keySetRef` names a key set: the SHA-256 of its two tagged keys.
-- **The ownership proof**: the wallet's EIP-191 signature over the publication message (`originPublicKeyPublicationMessage(appOrigin, keySet)`), which names the app origin and both keys, algorithm-tagged, with what each is for:
+- **The key set**: an Ed25519 signing key and an X25519 encryption key, derived from the account's origin entropy, 32 secret bytes per app origin (`deriveKeySet`; with `@etherplay/connect`, the origin entropy `deriveOriginKeys` derives, never the origin signer's private key). Each is HKDF-SHA256 of the origin entropy under its own label (`delegated-identity ed25519 signing key`, `delegated-identity x25519 encryption key`), so every device of the account derives the same set and neither key is converted from the other. `keySetRef` names a key set: the SHA-256 of its two tagged keys.
+- **The ownership proof**: the account's EIP-191 signature over the publication message (for an account whose authority is code, a signature its ERC-1271 `isValidSignature` accepts over the same digest) (`originPublicKeyPublicationMessage(appOrigin, keySet)`), which names the app origin and both keys, algorithm-tagged, with what each is for:
 
   ```
   Origin: https://game.example
@@ -43,7 +43,7 @@ import {
 	REQUEST_SIGNATURE_HEADER,
 } from 'delegated-identity';
 
-const keySet = deriveKeySet(originPrivateKey);
+const keySet = deriveKeySet(originEntropy); // 32 secret bytes for this account in this app origin
 
 // once per key set and app origin, by the wallet
 const ownershipSignature = await wallet.signMessage({
@@ -87,10 +87,39 @@ const verified = await verifyRequest({
 	keySet: claim.keySet,
 	ownershipSignature: claim.ownershipSignature,
 });
-// {ok: true, address, publicKey, timestamp} | {ok: false, reason: 'malformed' | 'expired' | 'not-authorized'}
+// {ok: true, address, publicKey, timestamp, via} | {ok: false, reason: 'malformed' | 'expired' | 'not-authorized' | 'unavailable'}
 ```
 
-On a server that keeps a key directory, the ownership proof once at registration (`recoverAccount({appOrigin, keySet, ownershipSignature})` answers the account it names), then only the request signature: `parseRequestSignature(header)` names the claimed key (to look its account up) and `verifyRequestSignature({...request, signature, publicKey})` checks the request against the registered key, with the same refusals.
+On a server that keeps a key directory, the ownership proof once at registration (`verifyAccount({address, appOrigin, keySet, ownershipSignature}, {chain})`, against the claimed address), then only the request signature: `parseRequestSignature(header)` names the claimed key (to look its account up) and `verifyRequestSignature({...request, signature, publicKey})` checks the request against the registered key, with the same refusals.
+
+## Accounts whose authority is code (ERC-1271, ERC-6492)
+
+A Safe, a 4337 or 7702 account, a frame-transaction or a post-quantum account cannot be checked with `ecrecover`: only its code can say whether it signed, on a chain. `verifyAccount` and `verifyRequest` take the app domain's **identity chain** as a `ChainReader`, two reads over whatever client the service has (the package takes no RPC dependency):
+
+```ts
+import {verifyAccount, type ChainReader} from 'delegated-identity';
+
+// over viem
+const chain: ChainReader = {
+	getCode: (address) => client.getCode({address}),
+	call: (request) => client.call(request),
+};
+
+const verdict = await verifyAccount({address, appOrigin, keySet, ownershipSignature}, {chain});
+// {ok: true, via: 'ecdsa' | 'contract'} | {ok: false, reason: 'malformed' | 'not-authorized' | 'unavailable'}
+```
+
+The chain is the verifier's configuration, one per app domain, never named in the signed message nor taken from the request. With it, in this order:
+
+1. A signature ending in the ERC-6492 suffix (an account not deployed yet) is unwrapped and checked by the account's code after its factory call, simulated in the `eth_call`, whatever `getCode` says.
+2. `getCode(address)`. No code: an EOA, and `ecrecover` must yield `address`.
+3. Code: the account decides, alone. `isValidSignature(EIP-191 digest of the publication message, signature)` must return exactly `0x1626ba7e`; there is no `ecrecover` fallback, so an account that moved to code cannot be spoken for by its old key.
+
+The ERC-1271 and ERC-6492 checks run in one `eth_call` with no `to`, whose data is the creation code of [`contracts/AccountSignatureCheck.sol`](contracts/AccountSignatureCheck.sol) (never deployed; compiled by `pnpm build:contract`, and the tests check the bytes are that source's). It never reverts on the account's answer, so a failing `call` or `getCode` always means the RPC failed, and the verdict is `unavailable`: a service must not answer it as forbidden. The call carries a gas limit (`gas`, default `DEFAULT_VERIFICATION_GAS`, 30 M), since a post-quantum signature check can cost millions; the service's RPC must allow it in `eth_call`.
+
+`policy: 'ecdsa-rejected'` (default `'ecdsa-accepted'`) refuses accounts without code: it is the verifier's half of the post-quantum transition, once the protocol deactivates ECDSA. Without `chain`, behaviour is that of 0.2: `ecrecover` against the claimed address, so a contract account is `not-authorized` (or `malformed`, for a signature that is not 64 or 65 bytes).
+
+**Caching** is the service's: `verifyAccount` reads the chain on every call. Cache `getCode` per address for minutes, and a positive verdict per (identity chain, address, key set reference) for a TTL that is the revocation latency for contract accounts (ERC-1271 answers against the account's current state, so a proof whose signers a Safe removed stops verifying within one TTL). Cache negative verdicts for seconds at most, so a newly deployed account is not locked out.
 
 ## Crypto
 
@@ -107,7 +136,7 @@ const ok = await ed25519Verify(signature, payload, signingPublicKeyBytes); // pr
 
 ## Dependencies
 
-`@noble/curves`, `@noble/hashes` and `@noble/secp256k1` (EIP-191 recovery of the ownership proof, the only secp256k1 and keccak left). An app or a library depending on this package does not pull in viem (its tests use viem as a dev dependency to cross-check the EIP-191 side).
+`@noble/curves`, `@noble/hashes` and `@noble/secp256k1` (EIP-191 recovery of the ownership proof, the only secp256k1 and keccak left). No RPC client: a service passes its own as a `ChainReader`. An app or a library depending on this package does not pull in viem (its tests use viem as a dev dependency to cross-check the EIP-191 and EIP-712 side, and run the Safe 1.4.1 contracts in `@ethereumjs/evm`, in process).
 
 ## License
 

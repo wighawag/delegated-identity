@@ -12,7 +12,10 @@
 import {keccak_256} from '@noble/hashes/sha3';
 import {bytesToHex, hexToBytes} from '@noble/hashes/utils';
 import {Signature} from '@noble/secp256k1';
+import {DEFAULT_VERIFICATION_GAS, isValidContractSignature, unwrapErc6492, type ChainReader} from './chain.js';
 import {ed25519PublicKey, ed25519Sign, ed25519Verify, hkdfSha256, sha256, x25519PublicKey} from './crypto.js';
+
+export {DEFAULT_VERIFICATION_GAS, type ChainReader} from './chain.js';
 
 export type Address = `0x${string}`;
 /** A 32-byte key, as 0x-prefixed lowercase hex. */
@@ -57,17 +60,19 @@ function toHex(bytes: Uint8Array): Key {
 }
 
 /**
- * The key set of an account in an app, from its origin private key (with
- * `@etherplay/connect`, the origin key it derives per app origin): an Ed25519
- * key and an X25519 key, each HKDF-SHA256 of the origin private key (empty
- * salt) under its own label, never one converted from the other. Deterministic,
- * so every device of the account derives the same set. Throws unless the
- * origin private key is 32 bytes.
+ * The key set of an account in an app, from its origin entropy: 32 secret
+ * bytes the app holds for the account in this app origin (with
+ * `@etherplay/connect`, the origin entropy `deriveOriginKeys` derives per app
+ * origin, never the origin signer's private key, whose public key is public).
+ * An Ed25519 key and an X25519 key, each HKDF-SHA256 of the origin entropy
+ * (empty salt) under its own label, never one converted from the other.
+ * Deterministic, so every device of the account derives the same set. Any 32
+ * bytes are accepted; throws on any other length.
  */
-export function deriveKeySet(originPrivateKey: PrivateKey): KeySet {
-	const ikm = toPrivateKeyBytes(originPrivateKey);
+export function deriveKeySet(originEntropy: Uint8Array | `0x${string}`): KeySet {
+	const ikm = toPrivateKeyBytes(originEntropy);
 	if (ikm.length !== 32) {
-		throw new Error(`an origin private key is 32 bytes, got ${ikm.length}`);
+		throw new Error(`the origin entropy is 32 bytes, got ${ikm.length}`);
 	}
 	const signing = hkdfSha256(ikm, SIGNING_KEY_LABEL, 32);
 	const encryption = hkdfSha256(ikm, ENCRYPTION_KEY_LABEL, 32);
@@ -182,6 +187,128 @@ export async function recoverAccount(proof: {
 	return recoverMessageAddress(message, proof.ownershipSignature);
 }
 
+/**
+ * Whether a proof made with ECDSA alone (`ecrecover`) is still accepted from an account without
+ * code: `'ecdsa-accepted'` now, `'ecdsa-rejected'` once the protocol deactivates ECDSA (the post-
+ * quantum transition), when only an account's code can prove it.
+ */
+export type VerificationPolicy = 'ecdsa-accepted' | 'ecdsa-rejected';
+
+/** How `verifyAccount` and `verifyRequest` check an ownership proof. */
+export type VerificationOptions = {
+	/**
+	 * The app domain's identity chain (one per domain, the verifier's configuration, never a hint
+	 * from the request): what lets an account whose authority is code (a Safe, a 4337, 7702,
+	 * frame-transaction or post-quantum account) prove itself. Without it, only `ecrecover`.
+	 */
+	chain?: ChainReader;
+	/** Default `'ecdsa-accepted'`. `'ecdsa-rejected'` needs a `chain`. */
+	policy?: VerificationPolicy;
+	/** The gas limit passed with the `eth_call` (default `DEFAULT_VERIFICATION_GAS`). */
+	gas?: bigint;
+};
+
+/** A verdict on an ownership proof: `unavailable` is the chain's RPC failing, never a refusal. */
+export type VerifiedAccount =
+	{ok: true; via: 'ecdsa' | 'contract'} | {ok: false; reason: 'malformed' | 'not-authorized' | 'unavailable'};
+
+const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
+const HEX_PATTERN = /^0x(?:[0-9a-fA-F]{2})*$/;
+
+/**
+ * Does this ownership proof authorize the key set for the app origin on behalf of the CLAIMED
+ * `address`? The proof is checked against the claim, never only recovered.
+ *
+ * Without `chain`, as `recoverAccount` then a comparison: `ecrecover` must yield `address`, so a
+ * contract account is `not-authorized`. With `chain`:
+ *
+ * 1. A signature ending in the ERC-6492 suffix (an account not deployed yet) is unwrapped and the
+ *    account's code decides, after its factory call, whatever `getCode` says.
+ * 2. Otherwise `getCode(address)`. No code: an EOA, `ecrecover` must yield `address` (refused under
+ *    `'ecdsa-rejected'`).
+ * 3. Code: the account decides, alone: `isValidSignature(EIP-191 digest of the message, signature)`
+ *    must return exactly `0x1626ba7e`. No `ecrecover` fallback, so an account that moved to code
+ *    cannot be spoken for by its old key.
+ *
+ * `malformed`: a key set that is not two 32-byte keys, or a signature that is not hex (or, checked
+ * with `ecrecover`, not 64 or 65 bytes, or not a curve point; or an ERC-6492 wrapper that does not
+ * decode). A signature checked by code is opaque bytes of any length. `not-authorized`: well formed,
+ * but not `address`'s (a claimed address that is not 20 bytes of hex is no one's). `unavailable`:
+ * the chain's RPC failed. Results are not cached here: services cache them (see the README).
+ */
+export async function verifyAccount(
+	proof: {address: string; appOrigin: string; keySet: PublicKeySet; ownershipSignature: `0x${string}`},
+	options?: VerificationOptions,
+): Promise<VerifiedAccount> {
+	const chain = options?.chain;
+	const policy = options?.policy ?? 'ecdsa-accepted';
+	if (policy !== 'ecdsa-accepted' && policy !== 'ecdsa-rejected') {
+		throw new Error(`unknown verification policy: ${String(policy)}`);
+	}
+	if (policy === 'ecdsa-rejected' && !chain) {
+		throw new Error("the 'ecdsa-rejected' policy needs a chain: without one, no account could prove itself");
+	}
+	let message: string;
+	try {
+		message = originPublicKeyPublicationMessage(proof.appOrigin, proof.keySet);
+	} catch {
+		return {ok: false, reason: 'malformed'};
+	}
+	const signature = proof.ownershipSignature;
+	if (typeof signature !== 'string' || !HEX_PATTERN.test(signature)) {
+		return {ok: false, reason: 'malformed'};
+	}
+	const ecdsa = (): VerifiedAccount => {
+		let recovered: Address;
+		try {
+			recovered = recoverMessageAddress(message, signature);
+		} catch {
+			return {ok: false, reason: 'malformed'};
+		}
+		return typeof proof.address === 'string' && recovered === proof.address.toLowerCase()
+			? {ok: true, via: 'ecdsa'}
+			: {ok: false, reason: 'not-authorized'};
+	};
+	if (!chain) {
+		return ecdsa();
+	}
+	if (typeof proof.address !== 'string' || !ADDRESS_PATTERN.test(proof.address)) {
+		return {ok: false, reason: 'not-authorized'};
+	}
+	const account = proof.address.toLowerCase() as Address;
+	const gas = options?.gas ?? DEFAULT_VERIFICATION_GAS;
+	const contract = async (request: {signature: `0x${string}`; factory?: Address; factoryCalldata?: `0x${string}`}) => {
+		let valid: boolean;
+		try {
+			valid = await isValidContractSignature(chain, {account, hash: hashMessage(message), ...request}, gas);
+		} catch {
+			return {ok: false, reason: 'unavailable'} as const;
+		}
+		return valid ? ({ok: true, via: 'contract'} as const) : ({ok: false, reason: 'not-authorized'} as const);
+	};
+
+	let wrapped;
+	try {
+		wrapped = unwrapErc6492(signature);
+	} catch {
+		return {ok: false, reason: 'malformed'};
+	}
+	if (wrapped) {
+		return contract(wrapped);
+	}
+
+	let code: string | undefined;
+	try {
+		code = await chain.getCode(account);
+	} catch {
+		return {ok: false, reason: 'unavailable'};
+	}
+	if (code === undefined || code === null || code === '' || code === '0x') {
+		return policy === 'ecdsa-rejected' ? {ok: false, reason: 'not-authorized'} : ecdsa();
+	}
+	return contract({signature});
+}
+
 /** What a request signature covers: which server, which route, when, and the body. */
 export type RequestToSign = {
 	/** the origin of the server the request is for, e.g. `https://push.example` */
@@ -293,18 +420,20 @@ export async function verifyRequestSignature(
 }
 
 export type VerifiedRequest =
-	| {ok: true; address: Address; publicKey: Key; timestamp: number}
-	| {ok: false; reason: 'malformed' | 'expired' | 'not-authorized'};
+	| {ok: true; address: Address; publicKey: Key; timestamp: number; via: 'ecdsa' | 'contract'}
+	| {ok: false; reason: 'malformed' | 'expired' | 'not-authorized' | 'unavailable'};
 
 /**
  * Both proofs together, for a stateless service: does this request, signed by
  * the key set's signing key, speak for `address` in the app at `appOrigin`
- * (passed as the wallet signed it, never rebuilt here)? `malformed` when the
- * header, the key set or the ownership signature cannot be parsed; `expired`
- * outside the time window; `not-authorized` when they are well formed but do
- * not recover `address` (another account's proof, a proof for another app
+ * (passed as the wallet signed it, never rebuilt here)? The ownership proof is
+ * checked by `verifyAccount`, with the same `chain` and `policy`. `malformed`
+ * when the header, the key set or the ownership signature cannot be parsed;
+ * `expired` outside the time window; `not-authorized` when they are well formed
+ * but do not prove `address` (another account's proof, a proof for another app
  * origin or another key set, a request signed by another key, or for another
- * server, route or body).
+ * server, route or body); `unavailable` (only with a `chain`) when the chain's
+ * RPC failed, which a service must not answer as forbidden.
  */
 export async function verifyRequest(
 	request: RequestToSign & {
@@ -314,7 +443,7 @@ export async function verifyRequest(
 		keySet: PublicKeySet;
 		ownershipSignature: `0x${string}`;
 	},
-	options?: {now?: number; maxAgeMs?: number},
+	options?: {now?: number; maxAgeMs?: number} & VerificationOptions,
 ): Promise<VerifiedRequest> {
 	let signingKey: Key;
 	try {
@@ -326,18 +455,23 @@ export async function verifyRequest(
 	if (!checked.ok) {
 		return checked;
 	}
-	let recovered: Address;
-	try {
-		recovered = await recoverAccount({
+	const account = await verifyAccount(
+		{
+			address: request.address,
 			appOrigin: request.appOrigin,
 			keySet: request.keySet,
 			ownershipSignature: request.ownershipSignature,
-		});
-	} catch {
-		return {ok: false, reason: 'malformed'};
+		},
+		options,
+	);
+	if (!account.ok) {
+		return account;
 	}
-	if (typeof request.address !== 'string' || recovered !== request.address.toLowerCase()) {
-		return {ok: false, reason: 'not-authorized'};
-	}
-	return {ok: true, address: recovered, publicKey: checked.publicKey, timestamp: checked.timestamp};
+	return {
+		ok: true,
+		address: request.address.toLowerCase() as Address,
+		publicKey: checked.publicKey,
+		timestamp: checked.timestamp,
+		via: account.via,
+	};
 }
