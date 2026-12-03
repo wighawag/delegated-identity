@@ -33,6 +33,43 @@ function redacted(url: string): string {
 	}
 }
 
+/**
+ * Why `url` cannot be an RPC URL, or `undefined`: it must parse, be http(s), and carry no
+ * credentials (a `user:secret@` part would reach logs through the errors `fetch` throws; pass them
+ * as `headers` instead). Never echoes the URL.
+ */
+function rpcUrlProblem(url: string): string | undefined {
+	let parsed: URL;
+	try {
+		parsed = new URL(url);
+	} catch {
+		return 'is not a URL';
+	}
+	if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+		return 'is not http(s)';
+	}
+	if (parsed.username !== '' || parsed.password !== '') {
+		return 'carries credentials (user:password@); pass them as headers instead';
+	}
+	return undefined;
+}
+
+/** `message` with every spelling of `url` replaced by its origin. */
+function scrub(message: string, url: string): string {
+	let scrubbed = message;
+	const origin = redacted(url);
+	const spellings = [url];
+	try {
+		spellings.push(new URL(url).href);
+	} catch {
+		// nothing more to scrub
+	}
+	for (const spelling of spellings) {
+		if (spelling) scrubbed = scrubbed.split(spelling).join(origin);
+	}
+	return scrubbed;
+}
+
 function quantity(n: bigint): Hex {
 	return `0x${n.toString(16)}`;
 }
@@ -46,6 +83,8 @@ function quantity(n: bigint): Hex {
  *
  * `gas`, when given, is the gas limit of every `eth_call`, whatever `verifyAccount` asks
  * (`DEFAULT_VERIFICATION_GAS`, 30 M, unless told otherwise); the RPC must allow it.
+ * `url` must be http(s) without credentials (`user:password@`; pass them as `headers`), or this
+ * throws: errors are reported, and logged, by the URL's origin only, never its path or query.
  * Each JSON-RPC exchange is given up after `timeoutMs` (default `DEFAULT_RPC_TIMEOUT_MS`, 10 s),
  * rejecting (so `unavailable`): a stuck RPC must not hold a request for minutes. A contract check
  * makes up to three exchanges in a row (`eth_getCode`, `eth_blockNumber`, `eth_call`), plus
@@ -64,6 +103,10 @@ export function jsonRpcChainReader(options: {
 	const doFetch: Fetch = options.fetch ?? ((url, init) => (globalThis.fetch as unknown as Fetch)(url, init));
 	let nextId = 1;
 
+	const urlProblem = rpcUrlProblem(options.url);
+	if (urlProblem) {
+		throw new Error(`the identity chain RPC URL ${urlProblem}`);
+	}
 	const timeoutMs = options.timeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
 	if (!(timeoutMs > 0)) {
 		throw new Error(`timeoutMs is a positive number of milliseconds, got ${timeoutMs}`);
@@ -135,7 +178,9 @@ export function jsonRpcChainReader(options: {
 			await checkChain();
 			return await run();
 		} catch (error) {
-			const failure = error instanceof Error ? error : new Error(String(error));
+			// A fresh error whose message names the RPC by its origin only (fetch's own errors can carry
+			// the full URL, with a key in its path or query); no cause attached, for the same reason.
+			const failure = new Error(scrub(error instanceof Error ? error.message : String(error), options.url));
 			options.onError?.(failure);
 			throw failure;
 		}
@@ -179,7 +224,8 @@ export function jsonRpcChainReader(options: {
 /**
  * The identity chains of a service's configuration (its IDENTITY_CHAINS): entries separated by
  * commas or newlines, each `<domain>=<chainId>@<rpcUrl>`, the chain id in decimal and mandatory,
- * the URL http(s) (no commas: they separate entries). The domain as an origin is written (lowercase,
+ * the URL http(s) with no credentials (no `user:password@`: pass those as `headers`; no commas:
+ * they separate entries). The domain as an origin is written (lowercase,
  * no path, no default port), or it throws: it would never match a proof. Keyed by the app origin each domain names (`fromDomainToOrigin`), so a verifier
  * looks up the origin a proof names. At most one chain per domain: a domain listed twice throws, as
  * does any malformed entry. An app origin absent from the map has no identity chain (EOA only).
@@ -203,14 +249,9 @@ export function parseIdentityChains(text: string | undefined): Map<string, Ident
 		if (!/^[0-9]+$/.test(id) || !Number.isSafeInteger(Number(id)) || Number(id) <= 0) {
 			throw new Error(`the chain id of "${domain}" is not a positive decimal integer`);
 		}
-		let parsed: URL;
-		try {
-			parsed = new URL(url);
-		} catch {
-			throw new Error(`the RPC URL of "${domain}" is not a URL`);
-		}
-		if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-			throw new Error(`the RPC URL of "${domain}" is not http(s)`);
+		const problem = rpcUrlProblem(url);
+		if (problem) {
+			throw new Error(`the RPC URL of "${domain}" ${problem}`);
 		}
 		if (/\s/.test(domain) || domain === '') {
 			throw new Error(`malformed domain "${domain}"`);
