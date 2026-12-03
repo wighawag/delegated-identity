@@ -36,8 +36,8 @@ function quantity(n: bigint): Hex {
 
 /**
  * A `ChainReader` over JSON-RPC at `url`, for the chain `chainId`. Before its first read it asks
- * `eth_chainId` once: if the endpoint is on another chain, every read rejects (so every contract
- * check is `unavailable`) and `onError` hears why, each time; a failed `eth_chainId` is asked again
+ * `eth_chainId` once: if the endpoint is on another chain, every read rejects (so every check
+ * through this reader is `unavailable`, an EOA's included, since it starts with `getCode`) and `onError` hears why, each time; a failed `eth_chainId` is asked again
  * next time. Any RPC failure (HTTP, a JSON-RPC error, a node that cannot read an old block, a
  * malformed answer) rejects and is passed to `onError` (log it: an `unavailable` verdict hides it).
  *
