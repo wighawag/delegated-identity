@@ -459,6 +459,15 @@ export function parseRequestSignature(header: string): ParsedRequestSignature | 
 	};
 }
 
+/** The clock `now` names (a fixed time, or a clock to read), else the system's. */
+function readClock(now: number | (() => number) | undefined): number {
+	return typeof now === 'function' ? now() : (now ?? Date.now());
+}
+
+function isFresh(timestamp: number, options?: {now?: number | (() => number); maxAgeMs?: number}): boolean {
+	return Math.abs(readClock(options?.now) - timestamp) <= (options?.maxAgeMs ?? DEFAULT_MAX_REQUEST_AGE_MS);
+}
+
 export type CheckedRequest =
 	{ok: true; publicKey: Key; timestamp: number} | {ok: false; reason: 'malformed' | 'expired' | 'not-authorized'};
 
@@ -473,14 +482,13 @@ export type CheckedRequest =
  */
 export async function verifyRequestSignature(
 	request: RequestToSign & {signature: string; publicKey: Key},
-	options?: {now?: number; maxAgeMs?: number},
+	options?: {now?: number | (() => number); maxAgeMs?: number},
 ): Promise<CheckedRequest> {
 	const parsed = parseRequestSignature(request.signature);
 	if (!parsed) {
 		return {ok: false, reason: 'malformed'};
 	}
-	const now = options?.now ?? Date.now();
-	if (Math.abs(now - parsed.timestamp) > (options?.maxAgeMs ?? DEFAULT_MAX_REQUEST_AGE_MS)) {
+	if (!isFresh(parsed.timestamp, options)) {
 		return {ok: false, reason: 'expired'};
 	}
 	if (typeof request.publicKey !== 'string' || parsed.publicKey !== request.publicKey.toLowerCase()) {
@@ -514,6 +522,14 @@ export type VerifiedRequest =
  * origin or another key set, a request signed by another key, or for another
  * server, route or body); `unavailable` (only with a `chain`) when the chain's
  * RPC failed, which a service must not answer as forbidden.
+ *
+ * The time window is checked before the ownership proof and again after it,
+ * since a chain read can take a while: a request accepted is fresh at the END
+ * of verification. `now` is the system clock unless given, as a time or as a
+ * clock to read (a fixed time makes the second check the same as the first).
+ * A server refusing replays keeps each accepted signature until its timestamp
+ * plus `maxAgeMs`, measured from when verification ended (keeping it for twice
+ * `maxAgeMs` is a safe rule).
  */
 export async function verifyRequest(
 	request: RequestToSign & {
@@ -523,7 +539,7 @@ export async function verifyRequest(
 		keySet: PublicKeySet;
 		ownershipSignature: `0x${string}`;
 	},
-	options?: {now?: number; maxAgeMs?: number} & VerificationOptions,
+	options?: {now?: number | (() => number); maxAgeMs?: number} & VerificationOptions,
 ): Promise<VerifiedRequest> {
 	checkedOptions(options);
 	let signingKey: Key;
@@ -547,6 +563,11 @@ export async function verifyRequest(
 	);
 	if (!account.ok) {
 		return account;
+	}
+	// The ownership check may have read the chain for a while: a request at the window's edge is
+	// fresh only if it still is now, or a replay could outlive a once-only store kept for maxAgeMs.
+	if (!isFresh(checked.timestamp, options)) {
+		return {ok: false, reason: 'expired'};
 	}
 	return {
 		ok: true,
