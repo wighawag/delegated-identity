@@ -159,6 +159,7 @@ describe('the exports', () => {
 		expect(Object.keys(api).sort()).toEqual(
 			[
 				'DEFAULT_MAX_REQUEST_AGE_MS',
+				'DEFAULT_RPC_TIMEOUT_MS',
 				'DEFAULT_VERIFICATION_GAS',
 				'createVerificationCache',
 				'jsonRpcChainReader',

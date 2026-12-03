@@ -18,7 +18,7 @@ import {ed25519PublicKey, ed25519Sign, ed25519Verify, hkdfSha256, sha256, x25519
 
 export {DEFAULT_VERIFICATION_GAS, type ChainReader} from './chain.js';
 export {createVerificationCache, type VerificationCache} from './cache.js';
-export {jsonRpcChainReader, parseIdentityChains, type IdentityChainConfig} from './json-rpc.js';
+export {DEFAULT_RPC_TIMEOUT_MS, jsonRpcChainReader, parseIdentityChains, type IdentityChainConfig} from './json-rpc.js';
 export {fromDomainToOrigin} from './origin.js';
 
 export type Address = `0x${string}`;

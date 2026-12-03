@@ -989,6 +989,44 @@ describe('jsonRpcChainReader', () => {
 		}
 	});
 
+	it('gives up on a stuck RPC after timeoutMs: unavailable, the request aborted', async () => {
+		const errors: Error[] = [];
+		const signals: AbortSignal[] = [];
+		const wallet = newOwner();
+		const {keySet, message} = publication();
+		const proof = {
+			address: wallet.address,
+			appOrigin: APP,
+			keySet,
+			ownershipSignature: await wallet.signMessage({message}),
+		};
+		const stuck = (respectSignal: boolean) =>
+			jsonRpcChainReader({
+				url: 'https://rpc.example',
+				chainId: 1,
+				timeoutMs: 50,
+				onError: (error) => errors.push(error),
+				fetch: (url, init) => {
+					if (JSON.parse(init.body).method === 'eth_chainId') return rpcFetch()(url, init);
+					signals.push(init.signal!);
+					return new Promise((_, reject) => {
+						if (respectSignal) init.signal!.addEventListener('abort', () => reject(new Error('aborted')));
+					});
+				},
+			});
+		for (const respectSignal of [true, false]) {
+			const started = Date.now();
+			expect(await verifyAccount(proof, {chain: stuck(respectSignal)})).toEqual({ok: false, reason: 'unavailable'});
+			expect(Date.now() - started).toBeLessThan(2_000);
+		}
+		expect(signals.every((signal) => signal.aborted)).toBe(true);
+		expect(errors.map((error) => error.message)).toEqual([
+			'eth_getCode: no answer within 50 ms',
+			'eth_getCode: no answer within 50 ms',
+		]);
+		expect(() => jsonRpcChainReader({url: 'https://rpc.example', chainId: 1, timeoutMs: 0})).toThrow();
+	});
+
 	it('asks eth_chainId again after it failed', async () => {
 		let down = true;
 		const reader = jsonRpcChainReader({
