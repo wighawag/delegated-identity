@@ -94,19 +94,39 @@ On a server that keeps a key directory, the ownership proof once at registration
 
 ## Accounts whose authority is code (ERC-1271, ERC-6492)
 
-A Safe, a 4337 or 7702 account, a frame-transaction or a post-quantum account cannot be checked with `ecrecover`: only its code can say whether it signed, on a chain. `verifyAccount` and `verifyRequest` take the app domain's **identity chain** as a `ChainReader`, two reads over whatever client the service has (the package takes no RPC dependency):
+A Safe, a 4337 or 7702 account, a frame-transaction or a post-quantum account cannot be checked with `ecrecover`: only its code can say whether it signed, on a chain. `verifyAccount` and `verifyRequest` take the app domain's **identity chain** as a `ChainReader`. The package takes no RPC dependency: `jsonRpcChainReader` is one over plain `fetch`, and any client fits.
 
 ```ts
-import {verifyAccount, type ChainReader} from 'delegated-identity';
+import {createVerificationCache, jsonRpcChainReader, parseIdentityChains, verifyAccount} from 'delegated-identity';
 
-// over viem
+// once per process: IDENTITY_CHAINS="game.example=8453@https://base.rpc.example/KEY, other.example=1@https://…"
+const chains = new Map(
+	[...parseIdentityChains(process.env.IDENTITY_CHAINS)].map(([origin, {chainId, url}]) => [
+		origin,
+		jsonRpcChainReader({url, chainId, onError: (error) => console.error(error)}),
+	]),
+);
+const cache = createVerificationCache(); // lifetimes are security parameters: see below
+
+// per proof
+const verdict = await verifyAccount(
+	{address, appOrigin, keySet, ownershipSignature},
+	{chain: chains.get(appOrigin), cache}, // no chain for this origin: EOAs only, as before
+);
+// {ok: true, via: 'ecdsa'} | {ok: true, via: 'contract', block?}
+// | {ok: false, reason: 'not-authorized', account?: 'eoa' | 'contract', block?}
+// | {ok: false, reason: 'malformed' | 'unavailable'}
+```
+
+Over viem instead:
+
+```ts
 const chain: ChainReader = {
-	getCode: (address) => client.getCode({address}),
-	call: (request) => client.call(request),
+	getCode: (address, block) => client.getCode({address, blockNumber: block}),
+	call: ({block, ...request}) => client.call({...request, blockNumber: block}),
+	blockNumber: () => client.getBlockNumber({cacheTime: 0}),
+	chainId: client.chain.id,
 };
-
-const verdict = await verifyAccount({address, appOrigin, keySet, ownershipSignature}, {chain});
-// {ok: true, via: 'ecdsa' | 'contract'} | {ok: false, reason: 'malformed' | 'not-authorized' | 'unavailable'}
 ```
 
 The chain is the verifier's configuration, one per app domain, never named in the signed message nor taken from the request. With it, in this order:
@@ -115,11 +135,22 @@ The chain is the verifier's configuration, one per app domain, never named in th
 2. `getCode(address)`. No code: an EOA, and `ecrecover` must yield `address`.
 3. Code: the account decides, alone. `isValidSignature(EIP-191 digest of the publication message, signature)` must return exactly `0x1626ba7e`; there is no `ecrecover` fallback, so an account that moved to code cannot be spoken for by its old key.
 
-The ERC-1271 and ERC-6492 checks run in one `eth_call` with no `to`, whose data is the creation code of [`contracts/AccountSignatureCheck.sol`](contracts/AccountSignatureCheck.sol) (never deployed; compiled by `pnpm build:contract`, and the tests check the bytes are that source's). It never reverts on the account's answer, so a failing `call` or `getCode` always means the RPC failed, and the verdict is `unavailable`: a service must not answer it as forbidden. The call carries a gas limit (`gas`, default `DEFAULT_VERIFICATION_GAS`, 30 M), since a post-quantum signature check can cost millions; the service's RPC must allow it in `eth_call`. The identity chain's nodes must run creation calls in `eth_call` (every EVM chain does). One creation call carries at most 49,152 bytes (EIP-3860), so a contract account's signature, with its ERC-6492 factory call, can be up to about 47 KB; a longer one is `malformed`. `getCode` and `call` read the latest state, not necessarily the same block.
+A contract check reads the reader's `blockNumber()` first, runs at that block and reports it (`block`), so a service can record "verified at block B". `atBlock: B` runs every read at B instead ("was this proof valid at B?", for a reader of old messages); the node must still serve that state (an archive node for old blocks), `unavailable` otherwise. A refusal says which check refused (`account: 'eoa' | 'contract'`), so "this account's code no longer accepts this key" can be told from "never this account's".
+
+The ERC-1271 and ERC-6492 checks run in one `eth_call` with no `to`, whose data is the creation code of [`contracts/AccountSignatureCheck.sol`](contracts/AccountSignatureCheck.sol) (never deployed; compiled by `pnpm build:contract`, and the tests check the bytes are that source's). It never reverts on the account's answer, so a reader needs no revert handling: a failing `call`, `getCode` or `blockNumber` always means the RPC failed, and the verdict is `unavailable`, which a service must answer as unavailable (503), never as forbidden. The call carries a gas limit (`gas`, default `DEFAULT_VERIFICATION_GAS`, 30 M; `jsonRpcChainReader({gas})` overrides it), since a post-quantum signature check can cost millions; the RPC must allow it in `eth_call`. The identity chain's nodes must run creation calls in `eth_call` (every EVM chain does). One creation call carries at most 49,152 bytes (EIP-3860), so a contract account's signature, with its ERC-6492 factory call, can be up to about 47 KB; a longer one is `malformed`.
+
+`jsonRpcChainReader({url, chainId, gas?, fetch?, headers?, onError?})` asks `eth_chainId` once before its first read: on another chain, every contract check is `unavailable` and `onError` says why (without the URL's path, which often carries a key). `parseIdentityChains` reads the services' shared `IDENTITY_CHAINS` format: `<domain>=<chainId>@<rpcUrl>` entries separated by commas or newlines, the chain id mandatory, at most one chain per domain, keyed by the app origin the domain names; it throws on anything malformed.
 
 `policy: 'ecdsa-rejected'` (default `'ecdsa-accepted'`) refuses accounts without code: it is the verifier's half of the post-quantum transition, once the protocol deactivates ECDSA. Without `chain`, behaviour is that of 0.2: `ecrecover` against the claimed address, so a contract account is `not-authorized` (or `malformed`, for a signature that is not 64 or 65 bytes).
 
-**Caching** is the service's: `verifyAccount` reads the chain on every call. Cache `getCode` per address for minutes, and a positive verdict per (identity chain, address, key set reference) for a TTL that is the revocation latency for contract accounts (ERC-1271 answers against the account's current state, so a proof whose signers a Safe removed stops verifying within one TTL). Cache negative verdicts for seconds at most, so a newly deployed account is not locked out.
+**Caching**: `createVerificationCache({codeTtlMs, positiveTtlMs, negativeTtlMs, maxEntries})` is a bounded in-memory cache (least recently used out) of the ownership half only: `verifyRequest` still checks each request's own signature every time. Its lifetimes are security parameters:
+
+- `positiveTtlMs`, 10 min by default: a contract account's accepted proof is reused this long. It is the off-chain revocation latency for contract accounts: ERC-1271 answers against current state, so after a Safe removes the owners who signed, or an account rotates its key, the old proof keeps verifying for up to this long.
+- `codeTtlMs`, 5 min: whether an address has code. It bounds how late a move to code (a 7702 delegation, a deployment) is noticed, during which the old ECDSA key is still accepted.
+- `negativeTtlMs`, 5 s: a refusal, kept short so a newly deployed or approved account is not locked out.
+- `unavailable` is never cached; verdicts at an explicit `atBlock` never change and are kept until evicted.
+
+Keys name the chain (`chainId`, or the reader object), the address, the message (app origin and key set), the signature and the block, so one cache serves every identity chain of a service.
 
 ## Crypto
 

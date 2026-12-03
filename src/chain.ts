@@ -8,24 +8,35 @@ import {ACCOUNT_SIGNATURE_CHECK_BYTECODE} from './account-signature-check.js';
 type Hex = `0x${string}`;
 
 /**
- * The two reads `verifyAccount` makes, over any client or a bare JSON-RPC fetch. Both read the
- * identity chain's latest state (not necessarily the same block). Either may reject when the RPC
- * fails: the verdict is then `unavailable`, never `not-authorized`.
+ * What `verifyAccount` reads of the identity chain, over any client or a bare JSON-RPC fetch
+ * (`jsonRpcChainReader` is one). `block` is a block number to read at, `undefined` for the latest.
  *
- * - `getCode(address)`: `eth_getCode`; `undefined`, `'0x'` or `''` for no code.
- * - `call({to, data, gas})`: `eth_call`, resolving to the return data (or to `{data}`, as viem's
- *   `client.call` does). delegated-identity only makes calls with no `to` (a creation call, the
- *   `data` being init code that is never deployed), which never revert on the account's answer, so a
- *   rejection is the RPC's. The identity chain's nodes must run such calls (any EVM chain does; a
- *   chain that cannot run arbitrary init code in `eth_call` cannot be an identity chain). Pass `gas`
- *   on as the call's gas limit: a post-quantum signature check can need millions, and providers cap
- *   `eth_call` gas, so the RPC chosen must allow it.
+ * - `getCode(address, block)`: `eth_getCode`; `undefined`, `'0x'` or `''` for no code.
+ * - `call({to, data, gas, block})`: `eth_call`, resolving to the return data (or to `{data}`, as
+ *   viem's `client.call` does). delegated-identity only makes calls with no `to` (a creation call,
+ *   the `data` being init code that is never deployed), which never revert on the account's answer:
+ *   so a reader needs no revert handling, and any rejection is the RPC's. The identity chain's nodes
+ *   must run such calls (any EVM chain does; a chain that cannot run arbitrary init code in
+ *   `eth_call` cannot be an identity chain). Pass `gas` on as the call's gas limit: a post-quantum
+ *   signature check can need millions, and providers cap `eth_call` gas.
+ * - `blockNumber()` (optional): `eth_blockNumber`. With it, a contract check reads at that block and
+ *   reports it (`block` in the verdict); without it, at the latest, reporting none.
+ * - `chainId` (optional): names the chain in a `VerificationCache`'s keys. Without it, the reader
+ *   object itself does, so one cache can serve several readers either way.
  *
- * Over viem: `{getCode: (address) => client.getCode({address}), call: (request) => client.call(request)}`.
+ * Every method REJECTS when the RPC fails, including a node that cannot read an old block (no
+ * archive): the verdict is then `unavailable`, never `not-authorized`.
+ *
+ * Over viem:
+ * `{getCode: (address, block) => client.getCode({address, blockNumber: block}),
+ *   call: ({block, ...request}) => client.call({...request, blockNumber: block}),
+ *   blockNumber: () => client.getBlockNumber({cacheTime: 0}), chainId}`.
  */
 export type ChainReader = {
-	getCode(address: Hex): Promise<Hex | undefined>;
-	call(request: {to?: Hex; data: Hex; gas?: bigint}): Promise<Hex | undefined | {data?: Hex}>;
+	getCode(address: Hex, block?: bigint): Promise<Hex | undefined>;
+	call(request: {to?: Hex; data: Hex; gas?: bigint; block?: bigint}): Promise<Hex | undefined | {data?: Hex}>;
+	blockNumber?(): Promise<bigint>;
+	chainId?: number;
 };
 
 /** The gas limit `verifyAccount` passes with its `eth_call` unless told otherwise. */
@@ -126,12 +137,13 @@ export async function isValidContractSignature(
 	chain: ChainReader,
 	request: {account: Hex; hash: Uint8Array; signature: Hex; factory?: Hex; factoryCalldata?: Hex},
 	gas: bigint,
+	block: bigint | undefined,
 ): Promise<boolean | 'too-large'> {
 	const call = accountSignatureCheckCall(request);
 	if ((call.length - 2) / 2 > MAX_INIT_CODE_SIZE) {
 		return 'too-large';
 	}
-	const response = await chain.call({data: call, gas});
+	const response = await chain.call(block === undefined ? {data: call, gas} : {data: call, gas, block});
 	const data = typeof response === 'object' && response !== null ? response.data : response;
 	if (data === '0x01') {
 		return true;

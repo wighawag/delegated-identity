@@ -13,9 +13,13 @@ import {keccak_256} from '@noble/hashes/sha3';
 import {bytesToHex, hexToBytes} from '@noble/hashes/utils';
 import {Signature} from '@noble/secp256k1';
 import {DEFAULT_VERIFICATION_GAS, isValidContractSignature, unwrapErc6492, type ChainReader} from './chain.js';
+import {cacheGet, cacheSet, chainKey, type VerificationCache} from './cache.js';
 import {ed25519PublicKey, ed25519Sign, ed25519Verify, hkdfSha256, sha256, x25519PublicKey} from './crypto.js';
 
 export {DEFAULT_VERIFICATION_GAS, type ChainReader} from './chain.js';
+export {createVerificationCache, type VerificationCache} from './cache.js';
+export {jsonRpcChainReader, parseIdentityChains, type IdentityChainConfig} from './json-rpc.js';
+export {fromDomainToOrigin} from './origin.js';
 
 export type Address = `0x${string}`;
 /** A 32-byte key, as 0x-prefixed lowercase hex. */
@@ -36,21 +40,6 @@ export const REQUEST_SIGNATURE_HEADER = 'SIGNATURE';
 
 /** How far a request's timestamp may be from the server's clock, either way. */
 export const DEFAULT_MAX_REQUEST_AGE_MS = 60_000;
-
-/**
- * The origin an app's ownership proofs name, from what an app calls its domain:
- * an origin (`https://...` or `http://...`) is kept as it is; a bare host is
- * `http://` for localhost and `https://` otherwise.
- */
-export function fromDomainToOrigin(domain: string): string {
-	if (domain.startsWith('https://') || domain.startsWith('http://')) {
-		return domain;
-	}
-	if (domain === 'localhost' || domain.startsWith('localhost:')) {
-		return `http://${domain}`;
-	}
-	return `https://${domain}`;
-}
 
 const SIGNING_KEY_LABEL = 'delegated-identity ed25519 signing key';
 const ENCRYPTION_KEY_LABEL = 'delegated-identity x25519 encryption key';
@@ -206,11 +195,33 @@ export type VerificationOptions = {
 	policy?: VerificationPolicy;
 	/** The gas limit passed with the `eth_call` (default `DEFAULT_VERIFICATION_GAS`). */
 	gas?: bigint;
+	/**
+	 * Check at this block instead of the latest (the chain's node must still serve its state: an
+	 * archive node for old blocks, `unavailable` otherwise). "Was this proof valid at block B?"
+	 */
+	atBlock?: bigint;
+	/** Reuse chain reads and contract verdicts (`createVerificationCache`); needs a `chain`. */
+	cache?: VerificationCache;
 };
 
-/** A verdict on an ownership proof: `unavailable` is the chain's RPC failing, never a refusal. */
+/**
+ * A verdict on an ownership proof.
+ *
+ * - `ok`: `via: 'ecdsa'` (`ecrecover` yields the address) or `via: 'contract'` (the account's code
+ *   accepted it), with the `block` it was checked at when known (`atBlock`, or the reader's
+ *   `blockNumber()`).
+ * - `not-authorized`: well formed, but not the address's. With a `chain`, `account` says which check
+ *   refused (`'eoa'`: no code; `'contract'`: the account's code, with its `block`), so a reader can
+ *   tell "this account's code no longer accepts this key" from "never this account's".
+ * - `malformed`: does not parse (see `verifyAccount`).
+ * - `unavailable`: the chain's RPC failed. Never a refusal: a service answers it as unavailable
+ *   (503), never as forbidden.
+ */
 export type VerifiedAccount =
-	{ok: true; via: 'ecdsa' | 'contract'} | {ok: false; reason: 'malformed' | 'not-authorized' | 'unavailable'};
+	| {ok: true; via: 'ecdsa'}
+	| {ok: true; via: 'contract'; block?: bigint}
+	| {ok: false; reason: 'not-authorized'; account?: 'eoa' | 'contract'; block?: bigint}
+	| {ok: false; reason: 'malformed' | 'unavailable'};
 
 const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
 const HEX_PATTERN = /^0[xX](?:[0-9a-fA-F]{2})*$/;
@@ -230,19 +241,25 @@ const HEX_PATTERN = /^0[xX](?:[0-9a-fA-F]{2})*$/;
  *    must return exactly `0x1626ba7e`. No `ecrecover` fallback, so an account that moved to code
  *    cannot be spoken for by its old key.
  *
+ * Every read is at `atBlock` when given. Otherwise `getCode` reads the latest state, and a contract
+ * check reads the reader's `blockNumber()` first and runs at that block, reported in the verdict.
+ *
  * `malformed`: a key set that is not two 32-byte keys; a signature checked with `ecrecover` that is
  * not 64 or 65 bytes of hex, or not a curve point; one checked by code that is not hex, is an
  * ERC-6492 wrapper that does not decode, or is too long for one `eth_call` to carry (EIP-3860:
- * about 47 KB with its 6492 factory call). Otherwise a signature checked by code is
- * opaque bytes. `not-authorized`: well formed,
- * but not `address`'s (a claimed address that is not 20 bytes of hex is no one's). `unavailable`:
- * the chain's RPC failed. Results are not cached here: services cache them (see the README).
+ * about 47 KB with its 6492 factory call). Otherwise a signature checked by code is opaque bytes.
+ * `not-authorized`: well formed, but not `address`'s (a claimed address that is not 20 bytes of
+ * hex is no one's). `unavailable`: the chain's RPC failed.
+ *
+ * With `cache`, chain reads and contract verdicts are reused within its lifetimes (see
+ * `createVerificationCache`), keyed by the chain, the address, the message (app origin and key
+ * set), the signature and the block.
  */
 export async function verifyAccount(
 	proof: {address: string; appOrigin: string; keySet: PublicKeySet; ownershipSignature: `0x${string}`},
 	options?: VerificationOptions,
 ): Promise<VerifiedAccount> {
-	const policy = checkedPolicy(options);
+	const policy = checkedOptions(options);
 	const chain = options?.chain;
 	let message: string;
 	try {
@@ -260,9 +277,10 @@ export async function verifyAccount(
 		} catch {
 			return {ok: false, reason: 'malformed'};
 		}
-		return typeof proof.address === 'string' && recovered === proof.address.toLowerCase()
-			? {ok: true, via: 'ecdsa'}
-			: {ok: false, reason: 'not-authorized'};
+		if (typeof proof.address === 'string' && recovered === proof.address.toLowerCase()) {
+			return {ok: true, via: 'ecdsa'};
+		}
+		return chain ? {ok: false, reason: 'not-authorized', account: 'eoa'} : {ok: false, reason: 'not-authorized'};
 	};
 	if (!chain) {
 		return ecdsa();
@@ -274,23 +292,47 @@ export async function verifyAccount(
 	if (!HEX_PATTERN.test(proof.ownershipSignature)) {
 		return {ok: false, reason: 'malformed'};
 	}
-	const signature = `0x${proof.ownershipSignature.slice(2)}` as const;
+	const signature = `0x${proof.ownershipSignature.slice(2).toLowerCase()}` as const;
 	const gas = options?.gas ?? DEFAULT_VERIFICATION_GAS;
+	const atBlock = options?.atBlock;
+	const cache = options?.cache;
+	const chainName = cache ? chainKey(chain) : '';
+	const blockName = atBlock === undefined ? 'latest' : atBlock.toString();
+	const digest = hashMessage(message);
+
 	const contract = async (request: {
 		signature: `0x${string}`;
 		factory?: Address;
 		factoryCalldata?: `0x${string}`;
 	}): Promise<VerifiedAccount> => {
+		const key = `proof|${chainName}|${blockName}|${account}|${bytesToHex(digest)}|${bytesToHex(keccak_256(signature))}`;
+		if (cache) {
+			const cached = cacheGet<VerifiedAccount>(cache, key);
+			if (cached) {
+				return {...cached};
+			}
+		}
+		let block: bigint | undefined = atBlock;
 		let valid: boolean | 'too-large';
 		try {
-			valid = await isValidContractSignature(chain, {account, hash: hashMessage(message), ...request}, gas);
+			if (block === undefined && chain.blockNumber) {
+				block = await chain.blockNumber();
+			}
+			valid = await isValidContractSignature(chain, {account, hash: digest, ...request}, gas, block);
 		} catch {
 			return {ok: false, reason: 'unavailable'};
 		}
 		if (valid === 'too-large') {
 			return {ok: false, reason: 'malformed'};
 		}
-		return valid ? {ok: true, via: 'contract'} : {ok: false, reason: 'not-authorized'};
+		const verdict: VerifiedAccount = valid
+			? {ok: true, via: 'contract', ...(block === undefined ? {} : {block})}
+			: {ok: false, reason: 'not-authorized', account: 'contract', ...(block === undefined ? {} : {block})};
+		if (cache) {
+			const ttl = atBlock !== undefined ? Infinity : valid ? cache.ttl.positive : cache.ttl.negative;
+			cacheSet(cache, key, verdict, ttl);
+		}
+		return verdict;
 	};
 
 	let wrapped;
@@ -303,26 +345,45 @@ export async function verifyAccount(
 		return contract(wrapped);
 	}
 
-	let code: string | undefined;
-	try {
-		code = await chain.getCode(account);
-	} catch {
-		return {ok: false, reason: 'unavailable'};
+	let hasCode: boolean | undefined;
+	const codeKey = `code|${chainName}|${blockName}|${account}`;
+	if (cache) {
+		hasCode = cacheGet<boolean>(cache, codeKey);
 	}
-	if (code === undefined || code === null || code === '' || code === '0x') {
-		return policy === 'ecdsa-rejected' ? {ok: false, reason: 'not-authorized'} : ecdsa();
+	if (hasCode === undefined) {
+		let code: string | undefined | null;
+		try {
+			code = await (atBlock === undefined ? chain.getCode(account) : chain.getCode(account, atBlock));
+		} catch {
+			return {ok: false, reason: 'unavailable'};
+		}
+		hasCode = !(code === undefined || code === null || code === '' || code === '0x');
+		if (cache) {
+			cacheSet(cache, codeKey, hasCode, atBlock !== undefined ? Infinity : cache.ttl.code);
+		}
+	}
+	if (!hasCode) {
+		return policy === 'ecdsa-rejected' ? {ok: false, reason: 'not-authorized', account: 'eoa'} : ecdsa();
 	}
 	return contract({signature});
 }
 
-/** The policy the options name, or a throw for a configuration no proof could pass. */
-function checkedPolicy(options: VerificationOptions | undefined): VerificationPolicy {
+/** The policy the options name, or a throw for a configuration that cannot be meant. */
+function checkedOptions(options: VerificationOptions | undefined): VerificationPolicy {
 	const policy = options?.policy ?? 'ecdsa-accepted';
 	if (policy !== 'ecdsa-accepted' && policy !== 'ecdsa-rejected') {
 		throw new Error(`unknown verification policy: ${String(policy)}`);
 	}
-	if (policy === 'ecdsa-rejected' && !options?.chain) {
-		throw new Error("the 'ecdsa-rejected' policy needs a chain: without one, no account could prove itself");
+	if (!options?.chain) {
+		if (policy === 'ecdsa-rejected') {
+			throw new Error("the 'ecdsa-rejected' policy needs a chain: without one, no account could prove itself");
+		}
+		if (options?.atBlock !== undefined || options?.cache) {
+			throw new Error('atBlock and cache need a chain');
+		}
+	}
+	if (options?.atBlock !== undefined && (typeof options.atBlock !== 'bigint' || options.atBlock < 0n)) {
+		throw new Error('atBlock is a block number, as a bigint');
 	}
 	return policy;
 }
@@ -438,8 +499,9 @@ export async function verifyRequestSignature(
 }
 
 export type VerifiedRequest =
-	| {ok: true; address: Address; publicKey: Key; timestamp: number; via: 'ecdsa' | 'contract'}
-	| {ok: false; reason: 'malformed' | 'expired' | 'not-authorized' | 'unavailable'};
+	| {ok: true; address: Address; publicKey: Key; timestamp: number; via: 'ecdsa' | 'contract'; block?: bigint}
+	| {ok: false; reason: 'not-authorized'; account?: 'eoa' | 'contract'; block?: bigint}
+	| {ok: false; reason: 'malformed' | 'expired' | 'unavailable'};
 
 /**
  * Both proofs together, for a stateless service: does this request, signed by
@@ -463,7 +525,7 @@ export async function verifyRequest(
 	},
 	options?: {now?: number; maxAgeMs?: number} & VerificationOptions,
 ): Promise<VerifiedRequest> {
-	checkedPolicy(options);
+	checkedOptions(options);
 	let signingKey: Key;
 	try {
 		signingKey = `0x${taggedKeys(request.keySet).signing.slice('ed25519:0x'.length)}`;
@@ -492,5 +554,6 @@ export async function verifyRequest(
 		publicKey: checked.publicKey,
 		timestamp: checked.timestamp,
 		via: account.via,
+		...(account.via === 'contract' && account.block !== undefined ? {block: account.block} : {}),
 	};
 }

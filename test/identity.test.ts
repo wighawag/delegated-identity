@@ -160,6 +160,9 @@ describe('the exports', () => {
 			[
 				'DEFAULT_MAX_REQUEST_AGE_MS',
 				'DEFAULT_VERIFICATION_GAS',
+				'createVerificationCache',
+				'jsonRpcChainReader',
+				'parseIdentityChains',
 				'REQUEST_SIGNATURE_HEADER',
 				'deriveKeySet',
 				'fromDomainToOrigin',
@@ -624,5 +627,49 @@ describe('the backend', () => {
 		} finally {
 			Object.defineProperty(globalThis, 'crypto', crypto);
 		}
+	});
+});
+
+describe('parseIdentityChains', () => {
+	it('reads <domain>=<chainId>@<rpcUrl> entries, comma or newline separated, keyed by app origin', () => {
+		const chains = api.parseIdentityChains(
+			' game.example=8453@https://base.example/v2/KEY?x=1,\nlocalhost:5173=31337@http://localhost:8545\n\nhttps://other.example=1@https://user:pass@rpc.example/ ',
+		);
+		expect([...chains]).toEqual([
+			['https://game.example', {chainId: 8453, url: 'https://base.example/v2/KEY?x=1'}],
+			['http://localhost:5173', {chainId: 31337, url: 'http://localhost:8545'}],
+			['https://other.example', {chainId: 1, url: 'https://user:pass@rpc.example/'}],
+		]);
+		expect(api.parseIdentityChains(undefined).size).toBe(0);
+		expect(api.parseIdentityChains('').size).toBe(0);
+	});
+
+	it('throws on a malformed entry, a missing chain id, or a domain listed twice', () => {
+		for (const text of [
+			'game.example',
+			'game.example=https://rpc.example',
+			'game.example=@https://rpc.example',
+			'game.example=0x1@https://rpc.example',
+			'game.example=0@https://rpc.example',
+			'game.example=1@ftp://rpc.example',
+			'game.example=1@not a url',
+			'=1@https://rpc.example',
+			'game.example=1@https://a.example,https://game.example=2@https://b.example',
+		]) {
+			expect(() => api.parseIdentityChains(text), text).toThrow();
+		}
+	});
+
+	it('does not echo an RPC URL (it may carry a key) in its errors', () => {
+		expect(() => api.parseIdentityChains('game.example=x@https://rpc.example/SECRET')).toThrow(/^(?!.*SECRET)/);
+		expect(() => api.parseIdentityChains('game.example/SECRET')).toThrow(/^(?!.*SECRET)/);
+	});
+});
+
+describe('verifyAccount options', () => {
+	it('refuses atBlock or a cache without a chain', async () => {
+		const proof = {address: WALLET_ADDRESS, appOrigin: APP, keySet: KEY_SET, ownershipSignature: OWNERSHIP_SIGNATURE};
+		await expect(verifyAccount(proof, {atBlock: 1n})).rejects.toThrow(/need a chain/);
+		await expect(verifyAccount(proof, {cache: api.createVerificationCache()})).rejects.toThrow(/need a chain/);
 	});
 });
