@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- **Fix**: a refused ERC-6492 signature reported `account: 'contract'` even for an address with no code (a wallet, or nothing deployed), since the 6492 path asks no `getCode` first. Such a refusal now reads the code at the check's block: `account: 'contract'` only when the address has code there, the new `account: 'counterfactual'` otherwise (absent when that read fails). A consumer that reads `'contract'` as "this account's code refused it" (missiv's "revoked since") no longer mistakes a wallet for a contract account. Found by pq/missiv.
+
 ## 0.3.0
 
 Additive: with no new option, every check behaves as in 0.2. No wire change: the publication message and the request envelope are untouched, so every proof and request signature made with 0.2 still verifies.

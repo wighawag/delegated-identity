@@ -114,7 +114,7 @@ const verdict = await verifyAccount(
 	{chain: chains.get(appOrigin), cache}, // no chain for this origin: EOAs only, as before
 );
 // {ok: true, via: 'ecdsa'} | {ok: true, via: 'contract', block?}
-// | {ok: false, reason: 'not-authorized', account?: 'eoa' | 'contract', block?}
+// | {ok: false, reason: 'not-authorized', account?: 'eoa' | 'contract' | 'counterfactual', block?}
 // | {ok: false, reason: 'malformed' | 'unavailable'}
 ```
 
@@ -135,7 +135,7 @@ The chain is the verifier's configuration, one per app domain, never named in th
 2. `getCode(address)`. No code: an EOA, and `ecrecover` must yield `address`.
 3. Code: the account decides, alone. `isValidSignature(EIP-191 digest of the publication message, signature)` must return exactly `0x1626ba7e`; there is no `ecrecover` fallback, so an account that moved to code cannot be spoken for by its old key.
 
-A contract check reads the reader's `blockNumber()` first, runs at that block and reports it (`block`), so a service can record "verified at block B". `atBlock: B` runs every read at B instead ("was this proof valid at B?", for a reader of old messages); the node must still serve that state (an archive node for old blocks), `unavailable` otherwise. A refusal says which check refused (`account: 'eoa' | 'contract'`), so "this account's code no longer accepts this key" can be told from "never this account's".
+A contract check reads the reader's `blockNumber()` first, runs at that block and reports it (`block`), so a service can record "verified at block B". `atBlock: B` runs every read at B instead ("was this proof valid at B?", for a reader of old messages); the node must still serve that state (an archive node for old blocks), `unavailable` otherwise. A refusal says which check refused: `'eoa'` (no code, `ecrecover`), `'contract'` (the account's code, which it has at `block`) or `'counterfactual'` (an ERC-6492 claim for an address with no code at `block`: not deployed, or a wallet). Only `'contract'` means "this account's code no longer accepts this key"; the others mean "never this account's".
 
 The ERC-1271 and ERC-6492 checks run in one `eth_call` with no `to`, whose data is the creation code of [`contracts/AccountSignatureCheck.sol`](contracts/AccountSignatureCheck.sol) (never deployed; compiled by `pnpm build:contract`, and the tests check the bytes are that source's). It never reverts on the account's answer, so a reader needs no revert handling: a failing `call`, `getCode` or `blockNumber` always means the RPC failed, and the verdict is `unavailable`, which a service must answer as unavailable (503), never as forbidden. The call carries a gas limit (`gas`, default `DEFAULT_VERIFICATION_GAS`, 30 M; `jsonRpcChainReader({gas})` overrides it), since a post-quantum signature check can cost millions; the RPC must allow it in `eth_call`. The identity chain's nodes must run creation calls in `eth_call` (every EVM chain does). One creation call carries at most 49,152 bytes (EIP-3860), so a contract account's signature, with its ERC-6492 factory call, can be up to about 47 KB; a longer one is `malformed`.
 

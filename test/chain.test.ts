@@ -46,6 +46,12 @@ import {compileAccountSignatureCheck} from '../scripts/account-signature-check.m
 const APP = 'https://game.example';
 const CODE_OK = {ok: true, via: 'contract', block: expect.any(BigInt)};
 const REFUSED_BY_CODE = {ok: false, reason: 'not-authorized', account: 'contract', block: expect.any(BigInt)};
+const REFUSED_COUNTERFACTUAL = {
+	ok: false,
+	reason: 'not-authorized',
+	account: 'counterfactual',
+	block: expect.any(BigInt),
+};
 const REFUSED_AS_EOA = {ok: false, reason: 'not-authorized', account: 'eoa'};
 const CHAIN_ID = 1n; // the in-process EVM's chain (mainnet's id)
 const MAGIC_6492 = `0x${'6492'.repeat(16)}` as const;
@@ -602,7 +608,7 @@ describe('a counterfactual account (ERC-6492)', () => {
 				},
 				{chain: reader},
 			),
-		).toEqual(REFUSED_BY_CODE);
+		).toEqual(REFUSED_COUNTERFACTUAL);
 		const mallory = newOwner();
 		const elsewhere = safeDeployment([mallory], 1, 12n);
 		expect(
@@ -619,7 +625,7 @@ describe('a counterfactual account (ERC-6492)', () => {
 				},
 				{chain: reader},
 			),
-		).toEqual(REFUSED_BY_CODE);
+		).toEqual(REFUSED_COUNTERFACTUAL);
 		// a factory call that reverts
 		expect(
 			await verifyAccount(
@@ -631,7 +637,48 @@ describe('a counterfactual account (ERC-6492)', () => {
 				},
 				{chain: reader},
 			),
+		).toEqual(REFUSED_COUNTERFACTUAL);
+	});
+
+	it("says 'contract' only for an address with code: a wallet's 6492 claim is 'counterfactual'", async () => {
+		const {keySet, message} = publication();
+		const reader = chain.reader();
+		const wallet = newOwner();
+		for (const factoryAddress of [zeroAddress, factory]) {
+			expect(
+				await verifyAccount(
+					{
+						address: wallet.address,
+						appOrigin: APP,
+						keySet,
+						ownershipSignature: wrap6492(factoryAddress, '0x', '0xabcd'),
+					},
+					{chain: reader},
+				),
+			).toEqual(REFUSED_COUNTERFACTUAL);
+		}
+		const owner = newOwner();
+		const safe = await deploySafe([owner], 1, 13n);
+		const {factoryCalldata} = safeDeployment([owner], 1, 13n);
+		expect(
+			await verifyAccount(
+				{
+					address: safe,
+					appOrigin: APP,
+					keySet,
+					ownershipSignature: wrap6492(factory, factoryCalldata, await safeSignature(safe, message, [newOwner()])),
+				},
+				{chain: reader},
+			),
 		).toEqual(REFUSED_BY_CODE);
+		// the code read fails: the refusal stands, without saying which
+		const codeDown: ChainReader = {...reader, getCode: () => Promise.reject(new Error('down'))};
+		expect(
+			await verifyAccount(
+				{address: wallet.address, appOrigin: APP, keySet, ownershipSignature: wrap6492(zeroAddress, '0x', '0xabcd')},
+				{chain: codeDown},
+			),
+		).toEqual({ok: false, reason: 'not-authorized', block: expect.any(BigInt)});
 	});
 
 	it('prepares a deployed account that does not accept yet, and survives a factory that burns its gas', async () => {
