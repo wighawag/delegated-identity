@@ -1,0 +1,258 @@
+diff --git a/README.md b/README.md
+index 8d17c5b..6918cd0 100644
+--- a/README.md
++++ b/README.md
+@@ -139,7 +139,7 @@ A contract check reads the reader's `blockNumber()` first, runs at that block an
+ 
+ The ERC-1271 and ERC-6492 checks run in one `eth_call` with no `to`, whose data is the creation code of [`contracts/AccountSignatureCheck.sol`](contracts/AccountSignatureCheck.sol) (never deployed; compiled by `pnpm build:contract`, and the tests check the bytes are that source's). It never reverts on the account's answer, so a reader needs no revert handling: a failing `call`, `getCode` or `blockNumber` always means the RPC failed, and the verdict is `unavailable`, which a service must answer as unavailable (503), never as forbidden. The call carries a gas limit (`gas`, default `DEFAULT_VERIFICATION_GAS`, 30 M; `jsonRpcChainReader({gas})` overrides it), since a post-quantum signature check can cost millions; the RPC must allow it in `eth_call`. The identity chain's nodes must run creation calls in `eth_call` (every EVM chain does). One creation call carries at most 49,152 bytes (EIP-3860), so a contract account's signature, with its ERC-6492 factory call, can be up to about 47 KB; a longer one is `malformed`.
+ 
+-`jsonRpcChainReader({url, chainId, gas?, fetch?, headers?, onError?, timeoutMs?})` gives up on each JSON-RPC exchange after `timeoutMs` (10 s by default), aborting it, so a stuck RPC answers `unavailable` instead of holding a request for minutes; a contract check can make three exchanges in a row, so a service's own request timeout should allow for them. It asks `eth_chainId` once before its first read: on another chain, every check through that reader is `unavailable` (an EOA's included: it starts with `getCode`) and `onError` says why. Errors name the RPC by its origin only, never its path or query (which often carry a key); a URL with credentials (`user:password@`) is refused, so pass those as `headers`. `parseIdentityChains` reads the services' shared `IDENTITY_CHAINS` format: `<domain>=<chainId>@<rpcUrl>` entries separated by commas or newlines, the chain id mandatory, at most one chain per domain, keyed by the app origin the domain names (written as an origin is: lowercase, no path, no default port; RPC URLs cannot contain commas nor credentials); it throws on anything malformed.
++`jsonRpcChainReader({url, chainId, gas?, fetch?, headers?, onError?, timeoutMs?})` gives up on each JSON-RPC exchange after `timeoutMs` (10 s by default), aborting it, so a stuck RPC answers `unavailable` instead of holding a request for minutes; a contract check can make three exchanges in a row, so a service's own request timeout should allow for them. It asks `eth_chainId` once before its first read: on another chain, every check through that reader is `unavailable` (an EOA's included: it starts with `getCode`) and `onError` says why. Credentials in the URL (`https://user:password@host/...`) are supported: they are taken out of the URL (`fetch` refuses a URL that carries them) and sent as `Authorization: Basic` on every request (giving them and an `Authorization` header too throws). A key in the path or query works as it is. Errors name the RPC by its origin only, never its credentials, path or query. `parseIdentityChains` reads the services' shared `IDENTITY_CHAINS` format: `<domain>=<chainId>@<rpcUrl>` entries separated by commas or newlines, the chain id mandatory, at most one chain per domain, keyed by the app origin the domain names (written as an origin is: lowercase, no path, no default port; RPC URLs cannot contain commas); it throws on anything malformed.
+ 
+ **Cost of a refusal**: on a domain with an identity chain, anyone can make a key set, sign a request with it, and claim any address with code with a random ownership signature. Each costs the service an `eth_blockNumber` and an `eth_call` (up to the gas limit), and refusals are cached per signature, so they do not help. Rate-limit unauthenticated requests (per IP, per claimed address) before verifying, or a spammer can spend the RPC quota and turn the domain's checks into `unavailable`.
+ 
+diff --git a/src/json-rpc.ts b/src/json-rpc.ts
+index 7be750b..dd5492b 100644
+--- a/src/json-rpc.ts
++++ b/src/json-rpc.ts
+@@ -34,9 +34,8 @@ function redacted(url: string): string {
+ }
+ 
+ /**
+- * Why `url` cannot be an RPC URL, or `undefined`: it must parse, be http(s), and carry no
+- * credentials (a `user:secret@` part would reach logs through the errors `fetch` throws; pass them
+- * as `headers` instead). Never echoes the URL.
++ * Why `url` cannot be an RPC URL, or `undefined`: it must parse and be http(s). Never echoes it.
++ * Credentials in it (`user:password@`) are fine: `jsonRpcChainReader` sends them as Basic auth.
+  */
+ function rpcUrlProblem(url: string): string | undefined {
+ 	let parsed: URL;
+@@ -48,24 +47,53 @@ function rpcUrlProblem(url: string): string | undefined {
+ 	if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+ 		return 'is not http(s)';
+ 	}
+-	if (parsed.username !== '' || parsed.password !== '') {
+-		return 'carries credentials (user:password@); pass them as headers instead';
+-	}
+ 	return undefined;
+ }
+ 
+-/** `message` with every spelling of `url` replaced by its origin. */
+-function scrub(message: string, url: string): string {
++/**
++ * An RPC URL split into what `fetch` can take (WHATWG `fetch` refuses a URL with credentials) and
++ * the credentials it carried, decoded, if any.
++ */
++function splitCredentials(url: string): {url: string; user?: string; password?: string} {
++	const parsed = new URL(url);
++	if (parsed.username === '' && parsed.password === '') {
++		return {url};
++	}
++	const user = decodeURIComponent(parsed.username);
++	const password = decodeURIComponent(parsed.password);
++	parsed.username = '';
++	parsed.password = '';
++	return {url: parsed.href, user, password};
++}
++
++/** `Basic base64(user:password)`, the UTF-8 bytes encoded (`btoa` alone takes Latin-1 only). */
++function basicAuthorization(user: string, password: string): string {
++	const bytes = new TextEncoder().encode(`${user}:${password}`);
++	let binary = '';
++	for (const byte of bytes) {
++		binary += String.fromCharCode(byte);
++	}
++	return `Basic ${btoa(binary)}`;
++}
++
++/** `message` with every spelling of the URL, and its credentials, replaced by the origin. */
++function scrub(message: string, url: string, secrets: string[]): string {
+ 	let scrubbed = message;
+ 	const origin = redacted(url);
+ 	const spellings = [url];
+ 	try {
+-		spellings.push(new URL(url).href);
++		const parsed = new URL(url);
++		spellings.push(parsed.href, parsed.username, parsed.password);
++		parsed.username = '';
++		parsed.password = '';
++		spellings.push(parsed.href);
+ 	} catch {
+ 		// nothing more to scrub
+ 	}
+-	for (const spelling of spellings) {
+-		if (spelling) scrubbed = scrubbed.split(spelling).join(origin);
++	spellings.push(...secrets);
++	// longest first, so a URL is replaced whole before a credential inside it
++	for (const spelling of spellings.filter((value) => value !== '').sort((a, b) => b.length - a.length)) {
++		scrubbed = scrubbed.split(spelling).join(origin);
+ 	}
+ 	return scrubbed;
+ }
+@@ -83,8 +111,11 @@ function quantity(n: bigint): Hex {
+  *
+  * `gas`, when given, is the gas limit of every `eth_call`, whatever `verifyAccount` asks
+  * (`DEFAULT_VERIFICATION_GAS`, 30 M, unless told otherwise); the RPC must allow it.
+- * `url` must be http(s) without credentials (`user:password@`; pass them as `headers`), or this
+- * throws: errors are reported, and logged, by the URL's origin only, never its path or query.
++ * `url` must be http(s), or this throws. Credentials in it (`https://user:password@host/...`) are
++ * taken out of the URL (`fetch` refuses them there) and sent as `Authorization: Basic` on every
++ * request; giving both them and an `Authorization` header throws. A key in the path or query works
++ * as it is. Errors are reported, and logged, by the URL's origin only: never its credentials, path
++ * or query.
+  * Each JSON-RPC exchange is given up after `timeoutMs` (default `DEFAULT_RPC_TIMEOUT_MS`, 10 s),
+  * rejecting (so `unavailable`): a stuck RPC must not hold a request for minutes. A contract check
+  * makes up to three exchanges in a row (`eth_getCode`, `eth_blockNumber`, `eth_call`), plus
+@@ -107,15 +138,24 @@ export function jsonRpcChainReader(options: {
+ 	if (urlProblem) {
+ 		throw new Error(`the identity chain RPC URL ${urlProblem}`);
+ 	}
++	const endpoint = splitCredentials(options.url);
++	const headers: Record<string, string> = {'content-type': 'application/json', ...options.headers};
++	if (endpoint.user !== undefined) {
++		if (Object.keys(headers).some((name) => name.toLowerCase() === 'authorization')) {
++			throw new Error('the identity chain RPC URL carries credentials and headers set Authorization: give one');
++		}
++		headers.authorization = basicAuthorization(endpoint.user, endpoint.password ?? '');
++	}
++	const secrets = endpoint.user === undefined ? [] : [endpoint.user, endpoint.password ?? '', headers.authorization];
+ 	const timeoutMs = options.timeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
+ 	if (!(timeoutMs > 0)) {
+ 		throw new Error(`timeoutMs is a positive number of milliseconds, got ${timeoutMs}`);
+ 	}
+ 
+ 	async function exchange(method: string, params: unknown[], signal: AbortSignal): Promise<unknown> {
+-		const response = await doFetch(options.url, {
++		const response = await doFetch(endpoint.url, {
+ 			method: 'POST',
+-			headers: {'content-type': 'application/json', ...options.headers},
++			headers,
+ 			body: JSON.stringify({jsonrpc: '2.0', id: nextId++, method, params}),
+ 			signal,
+ 		});
+@@ -180,7 +220,7 @@ export function jsonRpcChainReader(options: {
+ 		} catch (error) {
+ 			// A fresh error whose message names the RPC by its origin only (fetch's own errors can carry
+ 			// the full URL, with a key in its path or query); no cause attached, for the same reason.
+-			const failure = new Error(scrub(error instanceof Error ? error.message : String(error), options.url));
++			const failure = new Error(scrub(error instanceof Error ? error.message : String(error), options.url, secrets));
+ 			options.onError?.(failure);
+ 			throw failure;
+ 		}
+@@ -224,8 +264,8 @@ export function jsonRpcChainReader(options: {
+ /**
+  * The identity chains of a service's configuration (its IDENTITY_CHAINS): entries separated by
+  * commas or newlines, each `<domain>=<chainId>@<rpcUrl>`, the chain id in decimal and mandatory,
+- * the URL http(s) with no credentials (no `user:password@`: pass those as `headers`; no commas:
+- * they separate entries). The domain as an origin is written (lowercase,
++ * the URL http(s) (credentials in it are fine, sent as Basic auth by `jsonRpcChainReader`; no
++ * commas: they separate entries). The domain as an origin is written (lowercase,
+  * no path, no default port), or it throws: it would never match a proof. Keyed by the app origin each domain names (`fromDomainToOrigin`), so a verifier
+  * looks up the origin a proof names. At most one chain per domain: a domain listed twice throws, as
+  * does any malformed entry. An app origin absent from the map has no identity chain (EOA only).
+diff --git a/test/chain.test.ts b/test/chain.test.ts
+index 4b8858f..394d5c6 100644
+--- a/test/chain.test.ts
++++ b/test/chain.test.ts
+@@ -1027,13 +1027,8 @@ describe('jsonRpcChainReader', () => {
+ 		expect(() => jsonRpcChainReader({url: 'https://rpc.example', chainId: 1, timeoutMs: 0})).toThrow();
+ 	});
+ 
+-	it('refuses a URL with credentials or that does not parse, and never reports the URL past its origin', async () => {
+-		for (const url of [
+-			'https://user:SECRET@rpc.example/',
+-			'https://SECRET@rpc.example',
+-			'not a url SECRET',
+-			'ftp://rpc.example/SECRET',
+-		]) {
++	it('refuses a URL that does not parse or is not http(s), and never reports the URL past its origin', async () => {
++		for (const url of ['not a url SECRET', 'ftp://rpc.example/SECRET', 'https://rpc.example:99999/SECRET']) {
+ 			expect(() => jsonRpcChainReader({url, chainId: 1}), url).toThrow(/^(?!.*SECRET)/);
+ 		}
+ 		const errors: Error[] = [];
+@@ -1053,6 +1048,59 @@ describe('jsonRpcChainReader', () => {
+ 		expect(errors[0].cause).toBeUndefined();
+ 	});
+ 
++	it('sends URL credentials as Basic auth, from a clean URL, and never reports them', async () => {
++		const seen: {url: string; headers: Record<string, string>}[] = [];
++		const errors: Error[] = [];
++		const url = 'https://us%C3%A9r:p%40ss%3AWORD@rpc.example/v2/KEY?x=1';
++		const reader = jsonRpcChainReader({
++			url,
++			chainId: 1,
++			headers: {'x-extra': 'yes'},
++			onError: (error) => errors.push(error),
++			fetch: async (target, init) => {
++				seen.push({url: target, headers: init.headers});
++				return rpcFetch()(target, init);
++			},
++		});
++		expect(await reader.blockNumber!()).toBe(chain.latest);
++		expect(seen[0].url).toBe('https://rpc.example/v2/KEY?x=1');
++		expect(seen[0].headers).toEqual({
++			'content-type': 'application/json',
++			'x-extra': 'yes',
++			authorization: `Basic ${Buffer.from('usér:p@ss:WORD', 'utf8').toString('base64')}`,
++		});
++		// a failure, as Node's fetch reports it: nothing of the user, password, path or query
++		const failing = jsonRpcChainReader({
++			url,
++			chainId: 1,
++			onError: (error) => errors.push(error),
++			fetch: async (target) => {
++				throw new TypeError(`fetch failed: ${url} ${target} usér p@ss:WORD us%C3%A9r p%40ss%3AWORD`);
++			},
++		});
++		await expect(failing.blockNumber!()).rejects.toThrow();
++		expect(errors.length).toBe(1);
++		for (const secret of ['usér', 'p@ss', 'WORD', 'us%C3%A9r', 'p%40ss', 'KEY', 'x=1', 'Basic']) {
++			expect(errors[0].message).not.toContain(secret);
++		}
++		// credentials in the URL and an Authorization header: ambiguous, refused
++		expect(() => jsonRpcChainReader({url, chainId: 1, headers: {Authorization: 'Bearer token'}})).toThrow(
++			/^(?!.*(WORD|token)).*Authorization/,
++		);
++		// an Authorization header alone is passed on as it is
++		const bearer = jsonRpcChainReader({
++			url: 'https://rpc.example/',
++			chainId: 1,
++			headers: {Authorization: 'Bearer token'},
++			fetch: async (target, init) => {
++				seen.push({url: target, headers: init.headers});
++				return rpcFetch()(target, init);
++			},
++		});
++		await bearer.blockNumber!();
++		expect(seen.at(-1)!.headers.Authorization).toBe('Bearer token');
++	});
++
+ 	it('asks eth_chainId again after it failed', async () => {
+ 		let down = true;
+ 		const reader = jsonRpcChainReader({
+diff --git a/test/identity.test.ts b/test/identity.test.ts
+index cbf0e75..f3f2e43 100644
+--- a/test/identity.test.ts
++++ b/test/identity.test.ts
+@@ -668,14 +668,13 @@ describe('parseIdentityChains', () => {
+ 	it('does not echo an RPC URL (it may carry a key) in its errors', () => {
+ 		expect(() => api.parseIdentityChains('game.example=x@https://rpc.example/SECRET')).toThrow(/^(?!.*SECRET)/);
+ 		expect(() => api.parseIdentityChains('game.example/SECRET')).toThrow(/^(?!.*SECRET)/);
+-		for (const url of [
+-			'https://user:SECRET@rpc.example/',
+-			'https://:SECRET@rpc.example/',
+-			'https://SECRET@rpc.example/',
+-		]) {
+-			expect(() => api.parseIdentityChains(`game.example=1@${url}`), url).toThrow(/credentials/);
+-			expect(() => api.parseIdentityChains(`game.example=1@${url}`), url).toThrow(/^(?!.*SECRET)/);
+-		}
++		// credentials are kept for jsonRpcChainReader, which sends them as Basic auth
++		expect(
++			api.parseIdentityChains('game.example=1@https://user:SECRET@rpc.example/').get('https://game.example'),
++		).toEqual({
++			chainId: 1,
++			url: 'https://user:SECRET@rpc.example/',
++		});
+ 	});
+ });
+ 
