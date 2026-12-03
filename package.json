@@ -1,6 +1,6 @@
 {
 	"name": "delegated-identity",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"description": "A wallet-delegated key set and its proofs: the wallet authorizes an Ed25519 signing key and an X25519 encryption key for an app origin once, the signing key signs each request (server origin, route, time, body)",
 	"keywords": [
 		"ethereum",
@@ -8,6 +8,8 @@
 		"signature",
 		"authentication",
 		"eip-191",
+		"erc-1271",
+		"erc-6492",
 		"ed25519",
 		"x25519"
 	],
@@ -32,6 +34,7 @@
 		}
 	},
 	"files": [
+		"contracts",
 		"dist",
 		"src"
 	],
@@ -41,13 +44,18 @@
 		"@noble/secp256k1": "^2.2.3"
 	},
 	"devDependencies": {
+		"@ethereumjs/evm": "^10.1.3",
+		"@ethereumjs/util": "^10.1.3",
+		"@safe-global/safe-contracts": "1.4.1",
 		"prettier": "^3.5.3",
+		"solc": "0.8.28",
 		"typescript": "^5.8.2",
 		"viem": "^2.23.13",
 		"vitest": "^3.0.9"
 	},
 	"scripts": {
 		"build": "tsc --project tsconfig.json",
+		"build:contract": "node scripts/account-signature-check.mjs",
 		"format": "prettier --write .",
 		"format:check": "prettier --check .",
 		"test": "vitest run",

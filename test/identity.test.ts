@@ -14,6 +14,7 @@ import {
 	parseRequestSignature,
 	recoverAccount,
 	requestMessage,
+	verifyAccount,
 	signRequest,
 	verifyRequest,
 	verifyRequestSignature,
@@ -25,8 +26,8 @@ const APP = 'https://game.example';
 const SERVER = 'https://push.example';
 const NOW = 1_800_000_000_000;
 
-// The pinned vectors: an origin private key, and a wallet key for the ownership proof.
-const ORIGIN_PRIVATE_KEY = `0x${'42'.repeat(32)}` as const;
+// The pinned vectors: an origin entropy, and a wallet key for the ownership proof.
+const ORIGIN_ENTROPY = `0x${'42'.repeat(32)}` as const;
 const WALLET_PRIVATE_KEY = `0x${'07'.repeat(32)}` as const;
 const KEY_SET: KeySet = {
 	signing: {
@@ -83,12 +84,12 @@ function littleEndian(bytes: Uint8Array): bigint {
 
 describe('the derivation (independent of the backend: it always runs in @noble)', () => {
 	it('derives the pinned key set', () => {
-		expect(deriveKeySet(ORIGIN_PRIVATE_KEY)).toEqual(KEY_SET);
-		expect(deriveKeySet(hexToBytes(ORIGIN_PRIVATE_KEY.slice(2)))).toEqual(KEY_SET);
+		expect(deriveKeySet(ORIGIN_ENTROPY)).toEqual(KEY_SET);
+		expect(deriveKeySet(hexToBytes(ORIGIN_ENTROPY.slice(2)))).toEqual(KEY_SET);
 	});
 
 	it('is the HKDF-SHA256 the spec names, and the keys are those of the derived seeds (cross-checked with node:crypto)', () => {
-		const ikm = Buffer.from(ORIGIN_PRIVATE_KEY.slice(2), 'hex');
+		const ikm = Buffer.from(ORIGIN_ENTROPY.slice(2), 'hex');
 		const signing = Buffer.from(hkdfSync('sha256', ikm, Buffer.alloc(0), 'delegated-identity ed25519 signing key', 32));
 		const encryption = Buffer.from(
 			hkdfSync('sha256', ikm, Buffer.alloc(0), 'delegated-identity x25519 encryption key', 32),
@@ -108,7 +109,7 @@ describe('the derivation (independent of the backend: it always runs in @noble)'
 		expect(KEY_SET.encryption.publicKey).toBe(rawPublicKey('302e020100300506032b656e04220420', encryption));
 	});
 
-	it('gives the same key set twice from one origin key, and another from another', () => {
+	it('gives the same key set twice from one origin entropy, and another from another', () => {
 		const originKey = generatePrivateKey();
 		expect(deriveKeySet(originKey)).toEqual(deriveKeySet(originKey));
 		expect(deriveKeySet(generatePrivateKey()).signing.publicKey).not.toBe(deriveKeySet(originKey).signing.publicKey);
@@ -122,7 +123,7 @@ describe('the derivation (independent of the backend: it always runs in @noble)'
 		expect(keySet.encryption.publicKey).not.toBe(converted);
 	});
 
-	it('refuses an origin private key that is not 32 bytes', () => {
+	it('refuses an origin entropy that is not 32 bytes', () => {
 		expect(() => deriveKeySet('0x1234')).toThrow();
 	});
 });
@@ -158,6 +159,10 @@ describe('the exports', () => {
 		expect(Object.keys(api).sort()).toEqual(
 			[
 				'DEFAULT_MAX_REQUEST_AGE_MS',
+				'DEFAULT_VERIFICATION_GAS',
+				'createVerificationCache',
+				'jsonRpcChainReader',
+				'parseIdentityChains',
 				'REQUEST_SIGNATURE_HEADER',
 				'deriveKeySet',
 				'fromDomainToOrigin',
@@ -167,10 +172,57 @@ describe('the exports', () => {
 				'recoverAccount',
 				'requestMessage',
 				'signRequest',
+				'verifyAccount',
 				'verifyRequest',
 				'verifyRequestSignature',
 			].sort(),
 		);
+	});
+});
+
+describe('verifyAccount without a chain: ecrecover against the claimed address, as recoverAccount', () => {
+	const proof = {address: WALLET_ADDRESS, appOrigin: APP, keySet: KEY_SET, ownershipSignature: OWNERSHIP_SIGNATURE};
+
+	it('verifies the pinned proof, the claimed address in any case', async () => {
+		expect(await verifyAccount(proof)).toEqual({ok: true, via: 'ecdsa'});
+		expect(await verifyAccount({...proof, address: WALLET_ADDRESS.toUpperCase().replace('0X', '0x')})).toEqual({
+			ok: true,
+			via: 'ecdsa',
+		});
+		expect(await verifyAccount(proof, {policy: 'ecdsa-accepted'})).toEqual({ok: true, via: 'ecdsa'});
+		// as recoverAccount, whatever the prefix's case
+		const upper = `0X${OWNERSHIP_SIGNATURE.slice(2)}` as `0x${string}`;
+		expect(await verifyAccount({...proof, ownershipSignature: upper})).toEqual({ok: true, via: 'ecdsa'});
+	});
+
+	it('is not-authorized for another account, origin or key set, and malformed for what does not parse', async () => {
+		const account = await createAccount(APP);
+		expect(await verifyAccount({...proof, address: account.address})).toEqual({ok: false, reason: 'not-authorized'});
+		expect(await verifyAccount({...proof, appOrigin: 'https://other.example'})).toEqual({
+			ok: false,
+			reason: 'not-authorized',
+		});
+		expect(await verifyAccount({...proof, keySet: account.keySet})).toEqual({ok: false, reason: 'not-authorized'});
+		expect(await verifyAccount({...proof, address: 'nobody'})).toEqual({ok: false, reason: 'not-authorized'});
+		for (const ownershipSignature of ['0x', '0x1234', `0x${'zz'.repeat(65)}`, 'abcd', `${OWNERSHIP_SIGNATURE}0`, 42]) {
+			expect(await verifyAccount({...proof, ownershipSignature: ownershipSignature as `0x${string}`})).toEqual({
+				ok: false,
+				reason: 'malformed',
+			});
+		}
+		expect(await verifyAccount({...proof, keySet: {...KEY_SET, encryption: {publicKey: '0x02ab'}}})).toEqual({
+			ok: false,
+			reason: 'malformed',
+		});
+	});
+
+	it('refuses to run the ecdsa-rejected policy without a chain, or an unknown policy', async () => {
+		await expect(verifyAccount(proof, {policy: 'ecdsa-rejected'})).rejects.toThrow(/needs a chain/);
+		await expect(verifyAccount(proof, {policy: 'whatever' as 'ecdsa-accepted'})).rejects.toThrow(/unknown/);
+		// verifyRequest refuses it up front, whatever the request
+		await expect(
+			verifyRequest({...request(), signature: 'garbage', appOrigin: APP, ...proof}, {policy: 'ecdsa-rejected'}),
+		).rejects.toThrow(/needs a chain/);
 	});
 });
 
@@ -421,7 +473,13 @@ describe.each(BACKENDS)('with the %s backend', (backend) => {
 					},
 					{now: NOW},
 				),
-			).toEqual({ok: true, address: WALLET_ADDRESS, publicKey: KEY_SET.signing.publicKey, timestamp: NOW});
+			).toEqual({
+				ok: true,
+				address: WALLET_ADDRESS,
+				publicKey: KEY_SET.signing.publicKey,
+				timestamp: NOW,
+				via: 'ecdsa',
+			});
 		});
 
 		it('answers the account, the signing key and the timestamp, from public keys alone', async () => {
@@ -444,6 +502,7 @@ describe.each(BACKENDS)('with the %s backend', (backend) => {
 				address: account.address,
 				publicKey: account.keySet.signing.publicKey,
 				timestamp: NOW,
+				via: 'ecdsa',
 			});
 		});
 
@@ -567,6 +626,70 @@ describe('the backend', () => {
 			expect(await keySetRef(KEY_SET)).toBe(KEY_SET_REF);
 		} finally {
 			Object.defineProperty(globalThis, 'crypto', crypto);
+		}
+	});
+});
+
+describe('parseIdentityChains', () => {
+	it('reads <domain>=<chainId>@<rpcUrl> entries, comma or newline separated, keyed by app origin', () => {
+		const chains = api.parseIdentityChains(
+			' game.example=8453@https://base.example/v2/KEY?x=1,\nlocalhost:5173=31337@http://localhost:8545\n\nhttps://other.example=1@https://user:pass@rpc.example/ ',
+		);
+		expect([...chains]).toEqual([
+			['https://game.example', {chainId: 8453, url: 'https://base.example/v2/KEY?x=1'}],
+			['http://localhost:5173', {chainId: 31337, url: 'http://localhost:8545'}],
+			['https://other.example', {chainId: 1, url: 'https://user:pass@rpc.example/'}],
+		]);
+		expect(api.parseIdentityChains(undefined).size).toBe(0);
+		expect(api.parseIdentityChains('').size).toBe(0);
+	});
+
+	it('throws on a malformed entry, a missing chain id, or a domain listed twice', () => {
+		for (const text of [
+			'game.example',
+			'game.example=https://rpc.example',
+			'game.example=@https://rpc.example',
+			'game.example=0x1@https://rpc.example',
+			'game.example=0@https://rpc.example',
+			'game.example=1@ftp://rpc.example',
+			'game.example=1@not a url',
+			'=1@https://rpc.example',
+			'game.example=1@https://a.example,https://game.example=2@https://b.example',
+			'Game.example=1@https://rpc.example',
+			'game.example:443=1@https://rpc.example',
+			'https://game.example/=1@https://rpc.example',
+			'game.example/path=1@https://rpc.example',
+		]) {
+			expect(() => api.parseIdentityChains(text), text).toThrow();
+		}
+	});
+
+	it('does not echo an RPC URL (it may carry a key) in its errors', () => {
+		expect(() => api.parseIdentityChains('game.example=x@https://rpc.example/SECRET')).toThrow(/^(?!.*SECRET)/);
+		expect(() => api.parseIdentityChains('game.example/SECRET')).toThrow(/^(?!.*SECRET)/);
+	});
+});
+
+describe('verifyAccount options', () => {
+	it('ignores atBlock and a cache without a chain: an ECDSA proof is timeless', async () => {
+		const proof = {address: WALLET_ADDRESS, appOrigin: APP, keySet: KEY_SET, ownershipSignature: OWNERSHIP_SIGNATURE};
+		const cache = api.createVerificationCache();
+		expect(await verifyAccount(proof, {atBlock: 1n, cache})).toEqual({ok: true, via: 'ecdsa'});
+		expect(await verifyAccount({...proof, address: (await createAccount(APP)).address}, {cache})).toEqual({
+			ok: false,
+			reason: 'not-authorized',
+		});
+	});
+
+	it('refuses a cache that could not be bounded or timed', () => {
+		for (const options of [
+			{maxEntries: NaN},
+			{maxEntries: 0},
+			{maxEntries: 1.5},
+			{positiveTtlMs: NaN},
+			{codeTtlMs: -1},
+		]) {
+			expect(() => api.createVerificationCache(options), JSON.stringify(options)).toThrow();
 		}
 	});
 });
