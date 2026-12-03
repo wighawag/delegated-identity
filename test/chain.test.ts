@@ -509,6 +509,42 @@ describe('a Safe', () => {
 	});
 });
 
+describe('verifyRequest and a slow chain', () => {
+	it('re-checks the window after the ownership check: a request at its edge expires during a slow read', async () => {
+		const owners = [newOwner()];
+		const safe = await deploySafe(owners, 1, 60n);
+		const keySet = deriveKeySet(generatePrivateKey());
+		const request = {serverOrigin: 'https://push.example', method: 'POST', path: '/api/register', body: '{}'};
+		const sent = 1_800_000_000_000;
+		const claim = {
+			appOrigin: APP,
+			address: safe,
+			keySet,
+			ownershipSignature: await safeSignature(safe, originPublicKeyPublicationMessage(APP, keySet), owners),
+			signature: await signRequest({...request, timestamp: sent}, keySet.signing.privateKey),
+		};
+		let clock = sent + 59_000; // 1 s left in the 60 s window
+		const real = chain.reader();
+		const slow: ChainReader = {
+			getCode: real.getCode,
+			blockNumber: real.blockNumber,
+			call: async (args) => {
+				clock += 2_000; // the eth_call takes 2 s
+				return real.call(args);
+			},
+		};
+		expect(await verifyRequest({...request, ...claim}, {now: () => clock, chain: slow})).toEqual({
+			ok: false,
+			reason: 'expired',
+		});
+		clock = sent + 50_000;
+		expect(await verifyRequest({...request, ...claim}, {now: () => clock, chain: slow})).toMatchObject({
+			ok: true,
+			via: 'contract',
+		});
+	});
+});
+
 describe('a counterfactual account (ERC-6492)', () => {
 	it('an undeployed Safe signs through its factory call, and nothing is deployed', async () => {
 		const owner = newOwner();
