@@ -213,8 +213,10 @@ export type VerificationOptions = {
  *   accepted it), with the `block` it was checked at when known (`atBlock`, or the reader's
  *   `blockNumber()`).
  * - `not-authorized`: well formed, but not the address's. With a `chain`, `account` says which check
- *   refused (`'eoa'`: no code; `'contract'`: the account's code, with its `block`), so a reader can
- *   tell "this account's code no longer accepts this key" from "never this account's".
+ *   refused (`'eoa'`: no code; `'contract'`: the account's code, which it has at `block`;
+ *   `'counterfactual'`: an ERC-6492 claim for an address with no code at `block`, an account not
+ *   deployed or a wallet), so a reader can tell "this account's code no longer accepts this key" (only
+ *   `'contract'`) from "never this account's". Absent when unknown (the RPC failed on that read).
  * - `malformed`: does not parse (see `verifyAccount`).
  * - `unavailable`: the chain's RPC failed. Never a refusal: a service answers it as unavailable
  *   (503), never as forbidden.
@@ -222,7 +224,7 @@ export type VerificationOptions = {
 export type VerifiedAccount =
 	| {ok: true; via: 'ecdsa'}
 	| {ok: true; via: 'contract'; block?: bigint}
-	| {ok: false; reason: 'not-authorized'; account?: 'eoa' | 'contract'; block?: bigint}
+	| {ok: false; reason: 'not-authorized'; account?: 'eoa' | 'contract' | 'counterfactual'; block?: bigint}
 	| {ok: false; reason: 'malformed' | 'unavailable'};
 
 const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
@@ -338,6 +340,23 @@ export async function verifyAccount(
 		return verdict;
 	};
 
+	/** Whether the address has code at `block` (the latest when undefined), cached; throws when the RPC fails. */
+	const hasCodeAt = async (block: bigint | undefined): Promise<boolean> => {
+		const codeKey = `code|${chainName}|${block === undefined ? 'latest' : block.toString()}|${account}`;
+		const cached = cache ? cacheGet<boolean>(cache, codeKey) : undefined;
+		if (cached !== undefined) {
+			return cached;
+		}
+		const code: string | undefined | null = await (block === undefined
+			? chain.getCode(account)
+			: chain.getCode(account, block));
+		const result = !(code === undefined || code === null || code === '' || code === '0x');
+		if (cache) {
+			cacheSet(cache, codeKey, result, block !== undefined ? Infinity : cache.ttl.code);
+		}
+		return result;
+	};
+
 	let wrapped;
 	try {
 		wrapped = unwrapErc6492(signature);
@@ -345,25 +364,27 @@ export async function verifyAccount(
 		return {ok: false, reason: 'malformed'};
 	}
 	if (wrapped) {
-		return contract(wrapped);
+		const verdict = await contract(wrapped);
+		if (verdict.ok || verdict.reason !== 'not-authorized') {
+			return verdict;
+		}
+		// No code was asked first: say 'contract' only if the address has code, so a refusal of an
+		// ERC-6492 claim for a wallet (or for nothing deployed) is not read as "its code refused".
+		const {account: _, ...refusal} = verdict;
+		try {
+			return (await hasCodeAt(verdict.block ?? atBlock))
+				? {...refusal, account: 'contract'}
+				: {...refusal, account: 'counterfactual'};
+		} catch {
+			return refusal;
+		}
 	}
 
-	let hasCode: boolean | undefined;
-	const codeKey = `code|${chainName}|${blockName}|${account}`;
-	if (cache) {
-		hasCode = cacheGet<boolean>(cache, codeKey);
-	}
-	if (hasCode === undefined) {
-		let code: string | undefined | null;
-		try {
-			code = await (atBlock === undefined ? chain.getCode(account) : chain.getCode(account, atBlock));
-		} catch {
-			return {ok: false, reason: 'unavailable'};
-		}
-		hasCode = !(code === undefined || code === null || code === '' || code === '0x');
-		if (cache) {
-			cacheSet(cache, codeKey, hasCode, atBlock !== undefined ? Infinity : cache.ttl.code);
-		}
+	let hasCode: boolean;
+	try {
+		hasCode = await hasCodeAt(atBlock);
+	} catch {
+		return {ok: false, reason: 'unavailable'};
 	}
 	if (!hasCode) {
 		return policy === 'ecdsa-rejected' ? {ok: false, reason: 'not-authorized', account: 'eoa'} : ecdsa();
@@ -508,7 +529,7 @@ export async function verifyRequestSignature(
 
 export type VerifiedRequest =
 	| {ok: true; address: Address; publicKey: Key; timestamp: number; via: 'ecdsa' | 'contract'; block?: bigint}
-	| {ok: false; reason: 'not-authorized'; account?: 'eoa' | 'contract'; block?: bigint}
+	| {ok: false; reason: 'not-authorized'; account?: 'eoa' | 'contract' | 'counterfactual'; block?: bigint}
 	| {ok: false; reason: 'malformed' | 'expired' | 'unavailable'};
 
 /**
