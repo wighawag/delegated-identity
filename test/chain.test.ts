@@ -1027,6 +1027,32 @@ describe('jsonRpcChainReader', () => {
 		expect(() => jsonRpcChainReader({url: 'https://rpc.example', chainId: 1, timeoutMs: 0})).toThrow();
 	});
 
+	it('refuses a URL with credentials or that does not parse, and never reports the URL past its origin', async () => {
+		for (const url of [
+			'https://user:SECRET@rpc.example/',
+			'https://SECRET@rpc.example',
+			'not a url SECRET',
+			'ftp://rpc.example/SECRET',
+		]) {
+			expect(() => jsonRpcChainReader({url, chainId: 1}), url).toThrow(/^(?!.*SECRET)/);
+		}
+		const errors: Error[] = [];
+		const url = 'https://rpc.example/v2/SECRET?key=SECRET';
+		const reader = jsonRpcChainReader({
+			url,
+			chainId: 1,
+			onError: (error) => errors.push(error),
+			// as Node's fetch does: the full URL in the message, and in the cause
+			fetch: async () => {
+				throw Object.assign(new TypeError(`fetch failed: ${url} and ${new URL(url).href}`), {cause: new Error(url)});
+			},
+		});
+		await expect(reader.blockNumber!()).rejects.toThrow(/^(?!.*SECRET)/);
+		expect(errors.length).toBe(1);
+		expect(errors[0].message).toBe('fetch failed: https://rpc.example and https://rpc.example');
+		expect(errors[0].cause).toBeUndefined();
+	});
+
 	it('asks eth_chainId again after it failed', async () => {
 		let down = true;
 		const reader = jsonRpcChainReader({

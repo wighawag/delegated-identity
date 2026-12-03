@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.3
+
+- **RPC URLs never reach logs past their origin**: `jsonRpcChainReader` and `parseIdentityChains` refuse an RPC URL that does not parse, is not http(s), or carries credentials (`user:password@`; pass them as `headers`), without echoing it. Every error `jsonRpcChainReader` rejects with or passes to `onError` is a fresh one naming the RPC by its origin only (`fetch`'s own errors can carry the full URL, with a key in its path or query), with no `cause`.
+
 ## 0.3.2
 
 - **`jsonRpcChainReader({timeoutMs})`**: each JSON-RPC exchange is given up after `timeoutMs` (default `DEFAULT_RPC_TIMEOUT_MS`, 10 s): the request is aborted (`fetch` gets a `signal`) and the read rejects, so the check is `unavailable` instead of hanging on a stuck RPC for minutes. A contract check can make three exchanges in a row (`eth_getCode`, `eth_blockNumber`, `eth_call`). New export: `DEFAULT_RPC_TIMEOUT_MS`.

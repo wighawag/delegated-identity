@@ -634,12 +634,12 @@ describe('the backend', () => {
 describe('parseIdentityChains', () => {
 	it('reads <domain>=<chainId>@<rpcUrl> entries, comma or newline separated, keyed by app origin', () => {
 		const chains = api.parseIdentityChains(
-			' game.example=8453@https://base.example/v2/KEY?x=1,\nlocalhost:5173=31337@http://localhost:8545\n\nhttps://other.example=1@https://user:pass@rpc.example/ ',
+			' game.example=8453@https://base.example/v2/KEY?x=1,\nlocalhost:5173=31337@http://localhost:8545\n\nhttps://other.example=1@https://rpc.example/p@th=1 ',
 		);
 		expect([...chains]).toEqual([
 			['https://game.example', {chainId: 8453, url: 'https://base.example/v2/KEY?x=1'}],
 			['http://localhost:5173', {chainId: 31337, url: 'http://localhost:8545'}],
-			['https://other.example', {chainId: 1, url: 'https://user:pass@rpc.example/'}],
+			['https://other.example', {chainId: 1, url: 'https://rpc.example/p@th=1'}],
 		]);
 		expect(api.parseIdentityChains(undefined).size).toBe(0);
 		expect(api.parseIdentityChains('').size).toBe(0);
@@ -668,6 +668,14 @@ describe('parseIdentityChains', () => {
 	it('does not echo an RPC URL (it may carry a key) in its errors', () => {
 		expect(() => api.parseIdentityChains('game.example=x@https://rpc.example/SECRET')).toThrow(/^(?!.*SECRET)/);
 		expect(() => api.parseIdentityChains('game.example/SECRET')).toThrow(/^(?!.*SECRET)/);
+		for (const url of [
+			'https://user:SECRET@rpc.example/',
+			'https://:SECRET@rpc.example/',
+			'https://SECRET@rpc.example/',
+		]) {
+			expect(() => api.parseIdentityChains(`game.example=1@${url}`), url).toThrow(/credentials/);
+			expect(() => api.parseIdentityChains(`game.example=1@${url}`), url).toThrow(/^(?!.*SECRET)/);
+		}
 	});
 });
 
