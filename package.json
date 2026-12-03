@@ -1,6 +1,6 @@
 {
 	"name": "delegated-identity",
-	"version": "0.3.1",
+	"version": "0.3.2",
 	"description": "A wallet-delegated key set and its proofs: the wallet authorizes an Ed25519 signing key and an X25519 encryption key for an app origin once, the signing key signs each request (server origin, route, time, body)",
 	"keywords": [
 		"ethereum",

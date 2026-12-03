@@ -6,12 +6,15 @@ import {fromDomainToOrigin} from './origin.js';
 
 type Hex = `0x${string}`;
 
+/** How long `jsonRpcChainReader` waits for one JSON-RPC answer unless told otherwise. */
+export const DEFAULT_RPC_TIMEOUT_MS = 10_000;
+
 /** An identity chain as configured: its id, and an RPC endpoint on it. */
 export type IdentityChainConfig = {chainId: number; url: string};
 
 type Fetch = (
 	url: string,
-	init: {method: string; headers: Record<string, string>; body: string},
+	init: {method: string; headers: Record<string, string>; body: string; signal?: AbortSignal},
 ) => Promise<{
 	ok: boolean;
 	status: number;
@@ -43,7 +46,11 @@ function quantity(n: bigint): Hex {
  *
  * `gas`, when given, is the gas limit of every `eth_call`, whatever `verifyAccount` asks
  * (`DEFAULT_VERIFICATION_GAS`, 30 M, unless told otherwise); the RPC must allow it.
- * `fetch` defaults to the global one. No dependency.
+ * Each JSON-RPC exchange is given up after `timeoutMs` (default `DEFAULT_RPC_TIMEOUT_MS`, 10 s),
+ * rejecting (so `unavailable`): a stuck RPC must not hold a request for minutes. A contract check
+ * makes up to three exchanges in a row (`eth_getCode`, `eth_blockNumber`, `eth_call`), plus
+ * `eth_chainId` once. `fetch` defaults to the global one, and is passed an abort `signal`. No
+ * dependency.
  */
 export function jsonRpcChainReader(options: {
 	url: string;
@@ -52,15 +59,22 @@ export function jsonRpcChainReader(options: {
 	fetch?: Fetch;
 	headers?: Record<string, string>;
 	onError?: (error: Error) => void;
+	timeoutMs?: number;
 }): ChainReader & {chainId: number} {
 	const doFetch: Fetch = options.fetch ?? ((url, init) => (globalThis.fetch as unknown as Fetch)(url, init));
 	let nextId = 1;
 
-	async function request(method: string, params: unknown[]): Promise<unknown> {
+	const timeoutMs = options.timeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
+	if (!(timeoutMs > 0)) {
+		throw new Error(`timeoutMs is a positive number of milliseconds, got ${timeoutMs}`);
+	}
+
+	async function exchange(method: string, params: unknown[], signal: AbortSignal): Promise<unknown> {
 		const response = await doFetch(options.url, {
 			method: 'POST',
 			headers: {'content-type': 'application/json', ...options.headers},
 			body: JSON.stringify({jsonrpc: '2.0', id: nextId++, method, params}),
+			signal,
 		});
 		if (!response.ok) {
 			throw new Error(`${method}: HTTP ${response.status}`);
@@ -73,6 +87,24 @@ export function jsonRpcChainReader(options: {
 			throw new Error(`${method}: no result`);
 		}
 		return body.result;
+	}
+
+	/** One JSON-RPC exchange, given up after `timeoutMs` (the request aborted, the body too). */
+	async function request(method: string, params: unknown[]): Promise<unknown> {
+		const controller = new AbortController();
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timedOut = new Promise<never>((_, reject) => {
+			timer = setTimeout(() => {
+				controller.abort();
+				reject(new Error(`${method}: no answer within ${timeoutMs} ms`));
+			}, timeoutMs);
+		});
+		try {
+			// The race also bounds a `fetch` that ignores the signal.
+			return await Promise.race([exchange(method, params, controller.signal), timedOut]);
+		} finally {
+			clearTimeout(timer);
+		}
 	}
 
 	let checked: Promise<void> | undefined;

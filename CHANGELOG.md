@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- **`jsonRpcChainReader({timeoutMs})`**: each JSON-RPC exchange is given up after `timeoutMs` (default `DEFAULT_RPC_TIMEOUT_MS`, 10 s): the request is aborted (`fetch` gets a `signal`) and the read rejects, so the check is `unavailable` instead of hanging on a stuck RPC for minutes. A contract check can make three exchanges in a row (`eth_getCode`, `eth_blockNumber`, `eth_call`). New export: `DEFAULT_RPC_TIMEOUT_MS`.
+
 ## 0.3.1
 
 - **Fix**: a refused ERC-6492 signature reported `account: 'contract'` even for an address with no code (a wallet, or nothing deployed), since the 6492 path asks no `getCode` first. Such a refusal now reads the code at the check's block: `account: 'contract'` only when the address has code there, the new `account: 'counterfactual'` otherwise (absent when that read fails). A consumer that reads `'contract'` as "this account's code refused it" (missiv's "revoked since") no longer mistakes a wallet for a contract account. Found by pq/missiv.
