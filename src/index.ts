@@ -213,7 +213,7 @@ export type VerifiedAccount =
 	{ok: true; via: 'ecdsa' | 'contract'} | {ok: false; reason: 'malformed' | 'not-authorized' | 'unavailable'};
 
 const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
-const HEX_PATTERN = /^0x(?:[0-9a-fA-F]{2})*$/;
+const HEX_PATTERN = /^0[xX](?:[0-9a-fA-F]{2})*$/;
 
 /**
  * Does this ownership proof authorize the key set for the app origin on behalf of the CLAIMED
@@ -230,9 +230,11 @@ const HEX_PATTERN = /^0x(?:[0-9a-fA-F]{2})*$/;
  *    must return exactly `0x1626ba7e`. No `ecrecover` fallback, so an account that moved to code
  *    cannot be spoken for by its old key.
  *
- * `malformed`: a key set that is not two 32-byte keys, or a signature that is not hex (or, checked
- * with `ecrecover`, not 64 or 65 bytes, or not a curve point; or an ERC-6492 wrapper that does not
- * decode). A signature checked by code is opaque bytes of any length. `not-authorized`: well formed,
+ * `malformed`: a key set that is not two 32-byte keys; a signature checked with `ecrecover` that is
+ * not 64 or 65 bytes of hex, or not a curve point; one checked by code that is not hex, is an
+ * ERC-6492 wrapper that does not decode, or is too long for one `eth_call` to carry (EIP-3860:
+ * about 47 KB with its 6492 factory call). Otherwise a signature checked by code is
+ * opaque bytes. `not-authorized`: well formed,
  * but not `address`'s (a claimed address that is not 20 bytes of hex is no one's). `unavailable`:
  * the chain's RPC failed. Results are not cached here: services cache them (see the README).
  */
@@ -240,28 +242,21 @@ export async function verifyAccount(
 	proof: {address: string; appOrigin: string; keySet: PublicKeySet; ownershipSignature: `0x${string}`},
 	options?: VerificationOptions,
 ): Promise<VerifiedAccount> {
+	const policy = checkedPolicy(options);
 	const chain = options?.chain;
-	const policy = options?.policy ?? 'ecdsa-accepted';
-	if (policy !== 'ecdsa-accepted' && policy !== 'ecdsa-rejected') {
-		throw new Error(`unknown verification policy: ${String(policy)}`);
-	}
-	if (policy === 'ecdsa-rejected' && !chain) {
-		throw new Error("the 'ecdsa-rejected' policy needs a chain: without one, no account could prove itself");
-	}
 	let message: string;
 	try {
 		message = originPublicKeyPublicationMessage(proof.appOrigin, proof.keySet);
 	} catch {
 		return {ok: false, reason: 'malformed'};
 	}
-	const signature = proof.ownershipSignature;
-	if (typeof signature !== 'string' || !HEX_PATTERN.test(signature)) {
+	if (typeof proof.ownershipSignature !== 'string') {
 		return {ok: false, reason: 'malformed'};
 	}
 	const ecdsa = (): VerifiedAccount => {
 		let recovered: Address;
 		try {
-			recovered = recoverMessageAddress(message, signature);
+			recovered = recoverMessageAddress(message, proof.ownershipSignature);
 		} catch {
 			return {ok: false, reason: 'malformed'};
 		}
@@ -276,15 +271,26 @@ export async function verifyAccount(
 		return {ok: false, reason: 'not-authorized'};
 	}
 	const account = proof.address.toLowerCase() as Address;
+	if (!HEX_PATTERN.test(proof.ownershipSignature)) {
+		return {ok: false, reason: 'malformed'};
+	}
+	const signature = `0x${proof.ownershipSignature.slice(2)}` as const;
 	const gas = options?.gas ?? DEFAULT_VERIFICATION_GAS;
-	const contract = async (request: {signature: `0x${string}`; factory?: Address; factoryCalldata?: `0x${string}`}) => {
-		let valid: boolean;
+	const contract = async (request: {
+		signature: `0x${string}`;
+		factory?: Address;
+		factoryCalldata?: `0x${string}`;
+	}): Promise<VerifiedAccount> => {
+		let valid: boolean | 'too-large';
 		try {
 			valid = await isValidContractSignature(chain, {account, hash: hashMessage(message), ...request}, gas);
 		} catch {
-			return {ok: false, reason: 'unavailable'} as const;
+			return {ok: false, reason: 'unavailable'};
 		}
-		return valid ? ({ok: true, via: 'contract'} as const) : ({ok: false, reason: 'not-authorized'} as const);
+		if (valid === 'too-large') {
+			return {ok: false, reason: 'malformed'};
+		}
+		return valid ? {ok: true, via: 'contract'} : {ok: false, reason: 'not-authorized'};
 	};
 
 	let wrapped;
@@ -307,6 +313,18 @@ export async function verifyAccount(
 		return policy === 'ecdsa-rejected' ? {ok: false, reason: 'not-authorized'} : ecdsa();
 	}
 	return contract({signature});
+}
+
+/** The policy the options name, or a throw for a configuration no proof could pass. */
+function checkedPolicy(options: VerificationOptions | undefined): VerificationPolicy {
+	const policy = options?.policy ?? 'ecdsa-accepted';
+	if (policy !== 'ecdsa-accepted' && policy !== 'ecdsa-rejected') {
+		throw new Error(`unknown verification policy: ${String(policy)}`);
+	}
+	if (policy === 'ecdsa-rejected' && !options?.chain) {
+		throw new Error("the 'ecdsa-rejected' policy needs a chain: without one, no account could prove itself");
+	}
+	return policy;
 }
 
 /** What a request signature covers: which server, which route, when, and the body. */
@@ -445,6 +463,7 @@ export async function verifyRequest(
 	},
 	options?: {now?: number; maxAgeMs?: number} & VerificationOptions,
 ): Promise<VerifiedRequest> {
+	checkedPolicy(options);
 	let signingKey: Key;
 	try {
 		signingKey = `0x${taggedKeys(request.keySet).signing.slice('ed25519:0x'.length)}`;

@@ -9,15 +9,17 @@ type Hex = `0x${string}`;
 
 /**
  * The two reads `verifyAccount` makes, over any client or a bare JSON-RPC fetch. Both read the
- * identity chain's latest state. Either may reject when the RPC fails: the verdict is then
- * `unavailable`, never `not-authorized`.
+ * identity chain's latest state (not necessarily the same block). Either may reject when the RPC
+ * fails: the verdict is then `unavailable`, never `not-authorized`.
  *
  * - `getCode(address)`: `eth_getCode`; `undefined`, `'0x'` or `''` for no code.
  * - `call({to, data, gas})`: `eth_call`, resolving to the return data (or to `{data}`, as viem's
  *   `client.call` does). delegated-identity only makes calls with no `to` (a creation call, the
  *   `data` being init code that is never deployed), which never revert on the account's answer, so a
- *   rejection is always the RPC's. Pass `gas` on as the call's gas limit: a post-quantum signature
- *   check can need millions, and providers cap `eth_call` gas, so the RPC chosen must allow it.
+ *   rejection is the RPC's. The identity chain's nodes must run such calls (any EVM chain does; a
+ *   chain that cannot run arbitrary init code in `eth_call` cannot be an identity chain). Pass `gas`
+ *   on as the call's gas limit: a post-quantum signature check can need millions, and providers cap
+ *   `eth_call` gas, so the RPC chosen must allow it.
  *
  * Over viem: `{getCode: (address) => client.getCode({address}), call: (request) => client.call(request)}`.
  */
@@ -28,6 +30,13 @@ export type ChainReader = {
 
 /** The gas limit `verifyAccount` passes with its `eth_call` unless told otherwise. */
 export const DEFAULT_VERIFICATION_GAS = 30_000_000n;
+
+/**
+ * The most init code a creation call may carry (EIP-3860, enforced in `eth_call` too): the check's
+ * code, the signature and an ERC-6492 factory call together. A signature too long to fit cannot be
+ * checked, and is `malformed`.
+ */
+export const MAX_INIT_CODE_SIZE = 49_152;
 
 /** ERC-6492's suffix: a signature ending in it wraps `abi.encode(factory, factoryCalldata, signature)`. */
 export const ERC6492_SUFFIX = '6492649264926492649264926492649264926492649264926492649264926492';
@@ -109,15 +118,20 @@ export function accountSignatureCheckCall(request: {
 
 /**
  * Whether the contract account accepts `signature` over `hash` (ERC-1271, after the ERC-6492
- * factory call when there is one). Rejects when the RPC fails or answers something the check
- * cannot have returned.
+ * factory call when there is one); `'too-large'`, without a call, when the check cannot carry it
+ * (`MAX_INIT_CODE_SIZE`). Rejects when the RPC fails or answers something the check cannot have
+ * returned.
  */
 export async function isValidContractSignature(
 	chain: ChainReader,
 	request: {account: Hex; hash: Uint8Array; signature: Hex; factory?: Hex; factoryCalldata?: Hex},
 	gas: bigint,
-): Promise<boolean> {
-	const response = await chain.call({data: accountSignatureCheckCall(request), gas});
+): Promise<boolean | 'too-large'> {
+	const call = accountSignatureCheckCall(request);
+	if ((call.length - 2) / 2 > MAX_INIT_CODE_SIZE) {
+		return 'too-large';
+	}
+	const response = await chain.call({data: call, gas});
 	const data = typeof response === 'object' && response !== null ? response.data : response;
 	if (data === '0x01') {
 		return true;

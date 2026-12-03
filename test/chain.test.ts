@@ -70,9 +70,18 @@ contract Scripted {
 		if (mode == 3) { assembly { return(0, 1000000) } }
 		return response;
 	}
+}
+// An account that accepts once prepared: prepare() is the permissionless call an ERC-6492 wrapper
+// may name for an account already deployed.
+contract Preparable {
+	bool prepared;
+	function prepare() external { prepared = true; }
+	function isValidSignature(bytes32, bytes calldata) external view returns (bytes4) {
+		return prepared ? bytes4(0x1626ba7e) : bytes4(0);
+	}
 }`;
 
-function compileScripted(): Hex {
+function compileTestContracts(): {scripted: Hex; preparable: Hex} {
 	const output = JSON.parse(
 		solc.compile(
 			JSON.stringify({
@@ -82,7 +91,11 @@ function compileScripted(): Hex {
 			}),
 		),
 	);
-	return `0x${output.contracts['Scripted.sol'].Scripted.evm.bytecode.object}`;
+	const contracts = output.contracts['Scripted.sol'];
+	return {
+		scripted: `0x${contracts.Scripted.evm.bytecode.object}`,
+		preparable: `0x${contracts.Preparable.evm.bytecode.object}`,
+	};
 }
 
 const DEPLOYER = createAddressFromString(`0x${'d0'.repeat(20)}`);
@@ -190,6 +203,7 @@ let factory: Hex;
 let fallbackHandler: Hex;
 let checkBytecode: Hex;
 let scriptedBytecode: Hex;
+let preparableBytecode: Hex;
 
 /** A Safe's deployment: its address (CREATE2, computed here) and the factory call that deploys it. */
 function safeDeployment(owners: Owner[], threshold: number, saltNonce = 0n) {
@@ -244,7 +258,7 @@ async function deployScripted(response: Hex, mode = 0): Promise<Hex> {
 
 beforeAll(async () => {
 	checkBytecode = compileAccountSignatureCheck();
-	scriptedBytecode = compileScripted();
+	({scripted: scriptedBytecode, preparable: preparableBytecode} = compileTestContracts());
 	chain = await Chain.create();
 	singleton = await chain.deploy(SAFE.bytecode);
 	factory = await chain.deploy(PROXY_FACTORY.bytecode);
@@ -531,6 +545,29 @@ describe('a counterfactual account (ERC-6492)', () => {
 		).toEqual({ok: false, reason: 'not-authorized'});
 	});
 
+	it('prepares a deployed account that does not accept yet, and survives a factory that burns its gas', async () => {
+		const {keySet} = publication();
+		const reader = chain.reader();
+		const prepare = encodeFunctionData({
+			abi: [{type: 'function', name: 'prepare', inputs: [], outputs: [], stateMutability: 'nonpayable'}],
+			functionName: 'prepare',
+		});
+		const account = await chain.deploy(preparableBytecode);
+		const proof = {address: account, appOrigin: APP, keySet, ownershipSignature: '0xabcd' as Hex};
+		expect(await verifyAccount(proof, {chain: reader})).toEqual({ok: false, reason: 'not-authorized'});
+		expect(
+			await verifyAccount({...proof, ownershipSignature: wrap6492(account, prepare, '0xabcd')}, {chain: reader}),
+		).toEqual({ok: true, via: 'contract'});
+		// the preparation vanished with the eth_call
+		expect(await verifyAccount(proof, {chain: reader})).toEqual({ok: false, reason: 'not-authorized'});
+		const burner = await deployScripted('0x', 2);
+		for (const gas of [DEFAULT_VERIFICATION_GAS, 1_000_000n]) {
+			expect(
+				await verifyAccount({...proof, ownershipSignature: wrap6492(burner, '0x', '0xabcd')}, {chain: reader, gas}),
+			).toEqual({ok: false, reason: 'not-authorized'});
+		}
+	});
+
 	it('is malformed when the wrapper does not decode', async () => {
 		const {keySet} = publication();
 		const address = privateKeyToAccount(generatePrivateKey()).address;
@@ -584,9 +621,24 @@ describe('the account code decides alone', () => {
 		}
 	});
 
+	it('is malformed past what one eth_call can carry (EIP-3860), without calling', async () => {
+		const yes = await deployScripted(MAGIC_WORD);
+		chain.calls = [];
+		expect(await verdict(yes, `0x${'01'.repeat(47_000)}`)).toEqual({ok: true, via: 'contract'});
+		expect(await verdict(yes, `0x${'01'.repeat(49_152)}`)).toEqual({ok: false, reason: 'malformed'});
+		expect(chain.calls.length).toBe(1);
+	});
+
 	it('a revert, a gas burn or a megabyte of return data is not-authorized, never unavailable', async () => {
 		for (const mode of [1, 2, 3]) {
-			expect(await verdict(await deployScripted(MAGIC_WORD, mode))).toEqual({ok: false, reason: 'not-authorized'});
+			const account = await deployScripted(MAGIC_WORD, mode);
+			expect(await verdict(account)).toEqual({ok: false, reason: 'not-authorized'});
+			expect(
+				await verifyAccount(
+					{address: account, appOrigin: APP, keySet: publication().keySet, ownershipSignature: '0x'},
+					{chain: chain.reader(), gas: 200_000n},
+				),
+			).toEqual({ok: false, reason: 'not-authorized'});
 		}
 	});
 

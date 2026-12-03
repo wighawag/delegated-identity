@@ -187,6 +187,9 @@ describe('verifyAccount without a chain: ecrecover against the claimed address, 
 			via: 'ecdsa',
 		});
 		expect(await verifyAccount(proof, {policy: 'ecdsa-accepted'})).toEqual({ok: true, via: 'ecdsa'});
+		// as recoverAccount, whatever the prefix's case
+		const upper = `0X${OWNERSHIP_SIGNATURE.slice(2)}` as `0x${string}`;
+		expect(await verifyAccount({...proof, ownershipSignature: upper})).toEqual({ok: true, via: 'ecdsa'});
 	});
 
 	it('is not-authorized for another account, origin or key set, and malformed for what does not parse', async () => {
@@ -198,7 +201,7 @@ describe('verifyAccount without a chain: ecrecover against the claimed address, 
 		});
 		expect(await verifyAccount({...proof, keySet: account.keySet})).toEqual({ok: false, reason: 'not-authorized'});
 		expect(await verifyAccount({...proof, address: 'nobody'})).toEqual({ok: false, reason: 'not-authorized'});
-		for (const ownershipSignature of ['0x', '0x1234', `0x${'zz'.repeat(65)}`, 'abcd', `${OWNERSHIP_SIGNATURE}0`]) {
+		for (const ownershipSignature of ['0x', '0x1234', `0x${'zz'.repeat(65)}`, 'abcd', `${OWNERSHIP_SIGNATURE}0`, 42]) {
 			expect(await verifyAccount({...proof, ownershipSignature: ownershipSignature as `0x${string}`})).toEqual({
 				ok: false,
 				reason: 'malformed',
@@ -213,6 +216,10 @@ describe('verifyAccount without a chain: ecrecover against the claimed address, 
 	it('refuses to run the ecdsa-rejected policy without a chain, or an unknown policy', async () => {
 		await expect(verifyAccount(proof, {policy: 'ecdsa-rejected'})).rejects.toThrow(/needs a chain/);
 		await expect(verifyAccount(proof, {policy: 'whatever' as 'ecdsa-accepted'})).rejects.toThrow(/unknown/);
+		// verifyRequest refuses it up front, whatever the request
+		await expect(
+			verifyRequest({...request(), signature: 'garbage', appOrigin: APP, ...proof}, {policy: 'ecdsa-rejected'}),
+		).rejects.toThrow(/needs a chain/);
 	});
 });
 
